@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 @File     :   storage.py
-@Desc     :   存储层门面：4 张核心表的 CRUD + 轮次回档 + 历史冷备
+@Desc     :   存储层门面：5 张表的 CRUD（四表 + scene_notes 场景手记）+ 轮次回档 + 历史冷备
 @Note     :   红线：所有方法强制显式 world_id，绝不接受窗口/会话 id；
              JSON 列统一经 core.json 编解码；undo 依赖 state_diff 取反后原子应用
 """
@@ -871,10 +871,11 @@ class Storage:
     # ============================================
 
     def export_world(self, world_id: str) -> Optional[dict]:
-        """导出某世界四表全量数据（原始行），供全量存档；世界不存在返回 None。
+        """导出某世界全量数据（五表原始行），供全量存档；世界不存在返回 None。
 
         JSON 列保持库内原始文本（player_ids/global_flags/attributes_and_skills/
-        inventory/tags/background/context_data/state_diff），import_world 直插即可。
+        inventory/tags/background/context_data/state_diff/clues/revealed_clues），
+        import_world 直插即可。scene_notes 为迁移 9 新增，旧存档无该键。
         """
         if self.get_world(world_id) is None:
             return None
@@ -893,11 +894,16 @@ class Storage:
                 "SELECT * FROM chat_history_all WHERE world_id = ? ORDER BY id",
                 (world_id,),
             ).fetchall()
+            scenes = conn.execute(
+                "SELECT * FROM scene_notes WHERE world_id = ? ORDER BY scene_key",
+                (world_id,),
+            ).fetchall()
         return {
             "world": dict(world),
             "entities": [dict(r) for r in entities],
             "turns": [dict(r) for r in turns],
             "history": [dict(r) for r in history],
+            "scene_notes": [dict(r) for r in scenes],
         }
 
     def import_world(self, data: dict, world_id: str) -> None:
@@ -912,11 +918,14 @@ class Storage:
         entities = list(data.get("entities") or [])
         turns = list(data.get("turns") or [])
         history = list(data.get("history") or [])
+        scenes = list(data.get("scene_notes") or [])  # 状态：旧存档无该键，按空处理
         with self._db.transaction() as conn:
-            # 世界行：world_id 改写，其余列保留（含迁移列 global_recap/module_name/status/combat_runtime）
+            # 世界行：world_id 改写，其余列保留（含迁移列 global_recap/module_name/status/
+            # combat_runtime/active_scene_key——显式列清单，漏列会静默回落默认值）
             wcols = [
                 "world_id", "player_ids", "game_phase", "global_flags", "created_at",
                 "global_recap", "module_name", "status", "combat_runtime",
+                "active_scene_key",
             ]
             wvals = [
                 world_id,
@@ -928,6 +937,7 @@ class Storage:
                 world.get("module_name", ""),
                 world.get("status", "ACTIVE"),
                 world.get("combat_runtime", "{}"),
+                world.get("active_scene_key", ""),
             ]
             conn.execute(
                 f"INSERT INTO world_state ({', '.join(wcols)}) "
@@ -976,6 +986,26 @@ class Storage:
                     "VALUES (?, ?, ?, ?)",
                     (world_id, h.get("role", ""), h.get("content", ""),
                      h.get("created_at") or _now_iso()),
+                )
+            # 场景手记（含解锁进度）：world_id 改写，JSON 列保持原文直插
+            scols = [
+                "world_id", "scene_key", "scene_name", "base_note", "clues",
+                "revealed_clues", "arrival_snapshot", "updated_at_turn",
+            ]
+            for s in scenes:
+                conn.execute(
+                    f"INSERT INTO scene_notes ({', '.join(scols)}) "
+                    f"VALUES ({', '.join('?' * len(scols))})",
+                    [
+                        world_id,
+                        s.get("scene_key", ""),
+                        s.get("scene_name", ""),
+                        s.get("base_note", ""),
+                        s.get("clues", "[]"),
+                        s.get("revealed_clues", "[]"),
+                        s.get("arrival_snapshot", ""),
+                        s.get("updated_at_turn", 0),
+                    ],
                 )
 
 

@@ -205,3 +205,76 @@ async def test_adapter_save_list_and_load_save(storage, world_id, fake_llm, back
     assert "存档已读取" in out.text and restored in out.text
     assert adapter._world_id == restored
     assert storage.get_world(restored) is not None
+
+
+# ====================================================================
+# 场景手记随存档往返（迁移 9）
+# ====================================================================
+
+
+def _seed_scene_note(storage, world_id) -> None:
+    """写入一份带解锁记录与活跃场景的世界手记。"""
+    storage.upsert_scene_note(
+        world_id,
+        "scene_0001",
+        scene_name="玛丽家",
+        base_note="# 场景手记：玛丽家\n### 1. 场景风貌与公开陈设\n- 阴冷潮湿",
+        clues=[{"id": "clue_a", "gate": "搜查衣柜", "truth": "血衣", "retired": False}],
+        arrival_snapshot="双层木构旧宅，窗帘紧闭",
+        updated_at_turn=3,
+        revealed_clues=["clue_a"],
+    )
+    storage.set_active_scene_key(world_id, "scene_0001")
+
+
+def test_export_import_roundtrip_keeps_scene_notes(storage, world_id):
+    """导出后改名导入：手记、解锁记录、活跃场景三者全部保真。"""
+    _seed_scene_note(storage, world_id)
+    data = storage.export_world(world_id)
+    assert data["scene_notes"][0]["scene_key"] == "scene_0001"
+
+    target = "world_scene_restored"
+    storage.import_world(data, target)
+
+    note = storage.get_scene_note(target, "scene_0001")
+    assert note["scene_name"] == "玛丽家"
+    assert note["base_note"].startswith("# 场景手记：玛丽家")
+    assert note["clues"][0]["id"] == "clue_a"
+    assert note["revealed_clues"] == ["clue_a"]
+    assert note["arrival_snapshot"] == "双层木构旧宅，窗帘紧闭"
+    assert note["updated_at_turn"] == 3
+    assert storage.get_active_scene_key(target) == "scene_0001"
+
+
+def test_import_legacy_snapshot_without_scene_notes(storage, world_id):
+    """四表格式旧存档（无 scene_notes 键）导入须容忍缺失，不抛错。"""
+    _seed_scene_note(storage, world_id)
+    data = storage.export_world(world_id)
+    data.pop("scene_notes")
+    data["world"].pop("active_scene_key", None)
+
+    target = "world_legacy_restore"
+    storage.import_world(data, target)
+
+    assert storage.list_scene_notes(target) == []
+    assert storage.get_active_scene_key(target) == ""
+
+
+async def test_save_restore_world_keeps_scene_notes(storage, world_id, backup_root):
+    """/world save 全量存档到 /world load -save 恢复：手记与活跃场景一并还原。"""
+    mem = FakeMemory(storage=storage)
+    await _seed_world(storage, world_id, mem)
+    _seed_scene_note(storage, world_id)
+    ws.save_world(storage, mem, world_id, "s_scene")
+
+    from src.memory.worker import delete_world
+
+    await delete_world(storage, mem, world_id)
+
+    restored = "world_scene_from_backup"
+    await ws.restore_world(storage, mem, None, restored, "s_scene")
+
+    note = storage.get_scene_note(restored, "scene_0001")
+    assert note is not None
+    assert note["revealed_clues"] == ["clue_a"]
+    assert storage.get_active_scene_key(restored) == "scene_0001"
