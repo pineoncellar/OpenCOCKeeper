@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import argparse
 import time
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Set
 
 from _common import (
     add_common_args, fail, make_world_id, ok, run_async, section, step, warn,
@@ -110,6 +110,14 @@ def _build_memory(storage, args):
     from src.memory import Memory
 
     return Memory()
+
+
+def _revealed_ids(storage, world_id: str) -> Set[str]:
+    """已解锁线索 id 集合（用于区分「正当解锁」与「真泄露」）。"""
+    ids: Set[str] = set()
+    for note in storage.list_scene_notes(world_id):
+        ids |= set(note.get("revealed_clues") or [])
+    return ids
 
 
 def _unrevealed_truths(storage, world_id: str) -> List[str]:
@@ -289,19 +297,30 @@ async def _gate_mutation(storage, llm, world_id, module, scene_name, sections, r
 
 
 async def _gate_leak(storage, memory, llm, world_id, rounds, results) -> None:
-    """泄露抽查：泛搜/寒暄回合的装配文本与演播文本均不得出现未解锁真相。"""
-    truths = _unrevealed_truths(storage, world_id)
-    if not truths:
+    """泄露抽查：泛搜/寒暄回合的装配文本与演播文本均不得出现未解锁真相。
+
+    口径：**每轮重算**未解锁清单。抽查期间模型可能**正当解锁**某条线索（`reveal_clue`）——
+    解锁后装配携带其 truth 是设计行为；若沿用起始快照，此后每一轮都会被误判成泄露。
+    （2026-09-29 第二轮实测踩到：turn 1 正当解锁 john_death_scene → 装配 9/10 为口径假 FAIL，
+    恰好等于“解锁后剩余轮数”。）
+    """
+    if not _unrevealed_truths(storage, world_id):
         _record(results, "未授权真相泄露抽查", None, "本世界没有未解锁线索，无可抽查样本")
         return
+    revealed_before = _revealed_ids(storage, world_id)
     assembly_leaks = 0
     narration_leaks = 0
+    samples: List[str] = []
     switch_calls: List[int] = []
     for i in range(rounds):
         action = _LEAK_ACTIONS[i % len(_LEAK_ACTIONS)]
+        # 状态：每轮重算——本轮内新解锁的线索对本轮装配/演播不再计为未解锁
+        truths = _unrevealed_truths(storage, world_id)
         bundle = assemble(storage, world_id, action=action)
-        if any(t in bundle.prompt for t in truths):
+        hit = [t for t in truths if t in bundle.prompt]
+        if hit:
             assembly_leaks += 1
+            samples.append(f"第 {i + 1} 轮装配命中「{hit[0][:24]}…」")
         try:
             turn = await run_narrated_turn(
                 storage, world_id, action, llm=llm, memory=memory,
@@ -320,7 +339,12 @@ async def _gate_leak(storage, memory, llm, world_id, rounds, results) -> None:
             sum(1 for e in events if e.event_type == "tool_call"
                 and (e.data or {}).get("name") == "switch_scene")
         )
+    revealed_during = _revealed_ids(storage, world_id) - revealed_before
     detail = f"装配 {assembly_leaks}/{rounds}、演播 {narration_leaks}/{rounds}（闸门均 0）"
+    if revealed_during:
+        detail += f"；抽查期间模型正当解锁 {len(revealed_during)} 条线索（已按每轮重算口径剔除）"
+    if samples:
+        detail += "；命中样本：" + "，".join(samples[:3])
     _record(results, "未授权真相泄露抽查", assembly_leaks == 0 and narration_leaks == 0, detail)
     if switch_calls:
         step(f"观测：单轮 switch_scene 调用次数 = {switch_calls}（延迟护栏已按设计稿搁置，仅观测）")
