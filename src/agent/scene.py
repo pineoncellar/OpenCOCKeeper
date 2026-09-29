@@ -272,6 +272,26 @@ async def _build(
     )
 
 
+async def _is_unscoped(module_name: str) -> bool:
+    """模组是否没有章节结构（划界 <=1 节 = 全文兑底）。
+
+    全文兑底时定向检索实际返回整篇原文，变故锚点对该场景**没有作用域**：
+    实测这种模组上核验误报率约 27%（模组满篇都是死亡与变故，模型被问就倾向判 true），
+    故 _revisit 直接短路为现状维持（零 LLM）。探测失败时按"有结构"处理，
+    不因探测失败而悄悄改变核验语义。
+    """
+    if not module_name:
+        return False
+    try:
+        from ..retrieval import build_index_async
+
+        index = await build_index_async(module_name)
+        return len(index.sections or []) <= 1
+    except Exception as e:  # noqa: BLE001
+        logger.warning("模组章节数探测失败，按有结构处理: %s: %s", type(e).__name__, e)
+        return False
+
+
 async def _revisit(
     storage, llm, tier, world_id: str, scene_key: str, module_name: str, turn_num: int
 ) -> SceneSwitchResult:
@@ -280,6 +300,21 @@ async def _revisit(
     if note is None:
         raise SceneError(f"场景手记不存在：{scene_key}")
     scene_name = note["scene_name"] or scene_key
+
+    if await _is_unscoped(module_name):
+        # 状态：无章节结构 —— 锚点无作用域，不猜（零 LLM、零检索），直接现状维持
+        storage.set_active_scene_key(world_id, scene_key)
+        logger.info(
+            "重返核验：模组无章节结构（全文兑底），按现状维持处理（零 LLM）world=%s key=%s",
+            world_id, scene_key,
+        )
+        return SceneSwitchResult(
+            scene_key=scene_key,
+            scene_name=scene_name,
+            arrival_snapshot=note["arrival_snapshot"],
+            needs_update=False,
+            created=False,
+        )
 
     await _publish(
         "precheck", f"档案官正在核验「{scene_name}」是否有阶段变故…", world_id, turn_num

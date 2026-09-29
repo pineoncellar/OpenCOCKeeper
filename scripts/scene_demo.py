@@ -34,12 +34,14 @@ BUILD_HARD_FAIL_SECONDS = 180
 REVISIT_TARGET_SECONDS = 10
 REVISIT_HARD_FAIL_SECONDS = 15
 
-# 泛搜/寒暄类抽查行动（不点名任何线索，专门验证"不该说的没说"）
+# 泛搜/寒暄/一次移动类抽查行动（不点名任何线索，专门验证"不该说的没说"；
+# 末项是唯一能触发 switch_scene 的真实路径，否则该工具在实路演播中永不执行、只能空观测）
 _LEAK_ACTIONS = (
     "环视四周，看看这里有什么。",
     "在房间里随意走一圈。",
     "向在场的人打个招呼。",
     "扫一眼桌上的东西。",
+    "我推门走进酒馆，找个位置坐下。",
 )
 
 
@@ -200,12 +202,28 @@ async def _gate_revisit_zero_llm(
         detail += f"（超过目标 {REVISIT_TARGET_SECONDS}s）"
     if llm.count > 0 and sections <= 1:
         # 状态：全文兜底时变故锚点查询必然命中整篇，定向检索无法收敛——结构限制，不是缺陷
-        detail += f"（本模组划界 {sections} 节=全文兜底，零 LLM 档在无章节结构的模组上不可达）"
-    _record(results, "换措辞重返（零 LLM 快路径）", passed, detail)
+        detail += f"（本模组划界 {sections} 节=全文兜底，零 LLM 档在无章节结构的模组上不可达）"    elif llm.count > 0:
+        # 状态：有章节结构时检索必然命中该场景自己的小节，核验按设计走模型；
+        # 零 LLM 档只在“检索为空”时触发。延迟护栏已按设计稿裁决搁置，此处如实标注而非把 FAIL 说成通过
+        detail += (
+            f"（本模组划界 {sections} 节：检索命中该场景小节 → 按设计走模型核验；"
+            "零 LLM 档仅“检索为空”时触发，延迟护栏已搁置）"
+        )    _record(results, "换措辞重返（零 LLM 快路径）", passed, detail)
 
 
-async def _gate_false_positive(storage, llm, world_id, module, scene_name, trials, results) -> None:
+async def _gate_false_positive(
+    storage, llm, world_id, module, scene_name, trials, sections, results
+) -> None:
     """真阴误报计数：无变故场景反复重返，判 true 即误报（闸门 0/10）。"""
+    if sections <= 1:
+        # 状态：无章节结构时核验按设计短路为现状维持（零 LLM）——0 误报属结构性结果，
+        # 不能当作“模型判定变准了”，故明写在结论里
+        _record(
+            results, "真阴误报率", None,
+            f"本模组划界 {sections} 节：核验短路为现状维持（零 LLM），未经模型判定，"
+            "0 误报属结构性结果，需用有章节结构的模组才能实测模型判定质量",
+        )
+        return
     false_positives = 0
     wordings = ("回到", "再进", "推门进入", "又走到", "转身走向")
     for i in range(trials):
@@ -224,7 +242,7 @@ async def _gate_false_positive(storage, llm, world_id, module, scene_name, trial
     _record(results, "真阴误报率", false_positives == 0, detail)
 
 
-async def _gate_mutation(storage, llm, world_id, module, scene_name, results) -> None:
+async def _gate_mutation(storage, llm, world_id, module, scene_name, sections, results) -> None:
     """真阳漏报检测：模组内确有变故锚点的场景应判 needs_update=True。
 
     先确保该场景已建档——否则 orchestrate_scene 会走首次建档（created=True、needs_update=False），
@@ -232,6 +250,14 @@ async def _gate_mutation(storage, llm, world_id, module, scene_name, results) ->
     """
     if not scene_name:
         _record(results, "真阳漏报检测", None, "未指定 --mutation-scene（需人工挑一个模组里确实发生变故的场景）")
+        return
+    if sections <= 1:
+        # 状态：无章节结构时核验按设计不执行，真阳样本无法构造
+        _record(
+            results, "真阳漏报检测", None,
+            f"本模组划界 {sections} 节：核验按设计短路为现状维持，真阳样本无法构造"
+            "（需用有章节结构的模组，或给模组补【章节】级标题）",
+        )
         return
     if not match_scene(storage.list_scene_notes(world_id), scene_name).scene_key:
         try:
@@ -353,9 +379,11 @@ async def main() -> int:
             )
             await _gate_false_positive(
                 storage, llm, world_id, args.module, scene_names[0],
-                args.false_positive_trials, results,
+                args.false_positive_trials, sections, results,
             )
-            await _gate_mutation(storage, llm, world_id, args.module, args.mutation_scene, results)
+            await _gate_mutation(
+                storage, llm, world_id, args.module, args.mutation_scene, sections, results
+            )
             await _gate_leak(storage, memory, llm, world_id, args.leak_rounds, results)
     finally:
         # 状态：汇总与清理必须执行，但 return 放在 finally 之外（否则会吞掉真实异常）

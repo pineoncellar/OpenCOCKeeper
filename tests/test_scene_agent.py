@@ -71,6 +71,26 @@ def _precheck_payload(**overrides) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _two_section_module(modules_dir) -> None:
+    """把测试模组的划界缓存改成两节，让"结构化核验"路径可被单测覆盖。
+
+    单节 = 全文兑底，会命中"无章节结构直接判现状维持"的短路分支，
+    而二值判定与增量修订必须靠多节模组才能测到。
+    """
+    import json
+
+    from src.retrieval import clear_cache
+
+    cache = modules_dir / ".cache" / "test_module.docx.json"
+    data = json.loads(cache.read_text(encoding="utf-8"))
+    data["sections"] = [
+        {"title": "测试模组", "start_anchor": "测试模组"},
+        {"title": "正文", "start_anchor": "正文内容"},
+    ]
+    cache.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    clear_cache()
+
+
 # ====================================================================
 # 场景名匹配（纯逻辑）
 # ====================================================================
@@ -268,8 +288,39 @@ async def test_revisit_status_quo_is_zero_llm(storage, world_id):
     assert storage.get_active_scene_key(world_id) == SCENE_KEY
 
 
-async def test_revisit_mutation_revises_and_keeps_revealed(storage, world_id):
+async def test_revisit_unscoped_module_is_zero_llm_status_quo(storage, world_id):
+    """模组无章节结构（划界 <=1 节＝全文兑底）时：锚点没有场景作用域，直接判现状维持。
+
+    闸门实测根因——全文兑底模组上"变故锚点"退化为一整篇原文，
+    模型被问到"该场景有无变故"时满篇都是变故，误报率高达 ~27%，
+    故此处不做猜测（代价是把漏报风险转给"有章节结构才核验"）。
+    """
+    storage.upsert_scene_note(
+        world_id, SCENE_KEY, scene_name="测试模组", base_note="旧底稿",
+        arrival_snapshot="旧的入口快照", clues=[],
+    )
+    fake = FakeLLM(responses={TIER: _precheck_payload()})  # 若被调用则必判 true
+    result = await orchestrate_scene(
+        storage, fake.call, TIER, world_id, "测试模组", module_name="test_module.docx"
+    )
+    assert result.needs_update is False
+    assert result.arrival_snapshot == "旧的入口快照"
+    assert fake.calls == []  # 零 LLM
+    assert storage.get_active_scene_key(world_id) == SCENE_KEY
+
+
+def test_precheck_prompt_is_strict_about_branches():
+    """提示词必须明写"只有分支条款才算 true"——过宽的门槛是误报 2/10 的直接成因。"""
+    from src.core.prompts import get_prompt
+
+    text = get_prompt("scene.precheck")
+    assert "分支" in text
+    assert "needs_update 必须为 false" in text or "必须为 false" in text
+
+
+async def test_revisit_mutation_revises_and_keeps_revealed(storage, world_id, _tmp_modules):
     """模组命中变故锚点 → 判定状态突变：增量修订底稿、追加线索，解锁记录严格保留。"""
+    _two_section_module(_tmp_modules)
     storage.upsert_scene_note(
         world_id, SCENE_KEY, scene_name="测试模组", base_note="旧底稿",
         arrival_snapshot="旧的入口快照",
@@ -291,8 +342,9 @@ async def test_revisit_mutation_revises_and_keeps_revealed(storage, world_id):
     assert storage.get_active_scene_key(world_id) == SCENE_KEY
 
 
-async def test_revisit_mutation_without_revision_rejected(storage, world_id):
+async def test_revisit_mutation_without_revision_rejected(storage, world_id, _tmp_modules):
     """判定需更新但未产出修订底稿 → 拒绝落库（不留半截手记）。"""
+    _two_section_module(_tmp_modules)
     storage.upsert_scene_note(
         world_id, SCENE_KEY, scene_name="测试模组", base_note="旧底稿",
         arrival_snapshot="旧的入口快照",
