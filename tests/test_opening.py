@@ -30,28 +30,50 @@ def _seed_pc(storage, world_id, entity_id="pc_01", occupation="私家侦探"):
     )
 
 
+def _scene_build_json(scene_name: str) -> str:
+    """档案官建档输出（JSON），供 fake 在收到建档请求时返回。"""
+    import json
+
+    return json.dumps(
+        {
+            "scene_name": scene_name,
+            "arrival_snapshot": "事务所所在的街角雨后泛着水光",
+            "base_note": "# 场景手记：事务所\n### 1. 场景风貌与公开陈设\n- 环境基调：雨后的潮气",
+            "clues": [],
+        },
+        ensure_ascii=False,
+    )
+
+
 def _opening_step(
     scene_tag="阿诺兹堡 - 调查员事务所 - 雨后下午",
     narrative="雨后的清晨，委托人叩响事务所的门，递上一张名片与一份书单。",
     memories=("道格拉斯·金博尔一年前失踪未留踪迹。", "失窃的只有五本旧书。"),
+    scene_name=None,
 ):
-    """构造 fake 响应：首轮返回检索类工具调用，回填后调 present_opening 交卷。"""
+    """构造 fake 响应：首轮返回检索类工具调用，回填后调 present_opening 交卷。
+
+    scene_name 为 None 时 present_opening 不填该字段（用于验证降级取报幕首段）；
+    若收到档案官建档请求（system 含「档案官」），返回建档 JSON。
+    """
 
     def step(messages):
+        system = next((m["content"] for m in messages if m["role"] == "system"), "")
+        if "档案官" in system:
+            return _scene_build_json(scene_name or "测试模组")
         if any(m["role"] == "tool" for m in messages):
+            arguments = {
+                "scene_tag": scene_tag,
+                "opening_summary": "受托委托：委托人求查叔叔失踪与旧书失窃。",
+                "narrative_directive": narrative,
+                "seeded_memories": list(memories),
+            }
+            if scene_name is not None:  # 状态：仅在显式指定时携带，否则验证缺省降级
+                arguments["scene_name"] = scene_name
             return {
                 "text": None,
                 "tool_calls": [
-                    {
-                        "id": "c_open",
-                        "name": "present_opening",
-                        "arguments": {
-                            "scene_tag": scene_tag,
-                            "opening_summary": "受托委托：委托人求查叔叔失踪与旧书失窃。",
-                            "narrative_directive": narrative,
-                            "seeded_memories": list(memories),
-                        },
-                    }
+                    {"id": "c_open", "name": "present_opening", "arguments": arguments}
                 ],
             }
         return {
@@ -235,3 +257,49 @@ async def test_opening_narration_narrator_failure_no_side_effect(storage, world_
         )
     assert storage.get_turn(world_id, 0) is None
     assert storage.get_unsolidified_turns(world_id) == []
+
+
+# ====================================================================
+# 开局建档（设计稿第十一节裁决 2：开场即建档）
+# ====================================================================
+
+
+async def test_opening_builds_scene_note(storage, world_id, fake_llm):
+    """present_opening 给出 scene_name 时：落一份手记并切活跃场景指针。"""
+    _seed_pc(storage, world_id)
+    fake_llm.set_response("smart", _opening_step(scene_name="测试模组"))
+    opened = await run_opening_narration(storage, world_id, llm=fake_llm.call)
+
+    assert opened.setup.scene_name == "测试模组"
+    notes = storage.list_scene_notes(world_id)
+    assert len(notes) == 1
+    assert notes[0]["scene_name"] == "测试模组"
+    assert notes[0]["arrival_snapshot"]  # 入口快照就位
+    assert storage.get_active_scene_key(world_id) == notes[0]["scene_key"]
+    assert storage.get_turn(world_id, 0) is not None  # 三件套照常落库
+
+
+async def test_opening_scene_name_falls_back_to_scene_tag(storage, world_id, fake_llm):
+    """present_opening 漏填 scene_name：降级取报幕首段，不抛错。"""
+    _seed_pc(storage, world_id)
+    fake_llm.set_response(
+        "smart",
+        _opening_step(scene_tag="测试模组 - 事务所 - 雨后下午", scene_name=None),
+    )
+    opened = await run_opening_narration(storage, world_id, llm=fake_llm.call)
+
+    assert opened.setup.scene_name == "测试模组"
+    assert storage.get_active_scene_key(world_id)  # 用降级名建档成功
+    assert storage.list_scene_notes(world_id)[0]["scene_name"] == "测试模组"
+
+
+async def test_opening_scene_build_failure_degrades(storage, world_id, fake_llm):
+    """建档失败（模组检索为空）不阻断开场：Turn 0 照常落库，装配走占位兜底。"""
+    _seed_pc(storage, world_id)
+    fake_llm.set_response("smart", _opening_step(scene_name="北极考察站"))
+    opened = await run_opening_narration(storage, world_id, llm=fake_llm.call)
+
+    assert opened.narration
+    assert storage.get_turn(world_id, 0) is not None
+    assert storage.list_scene_notes(world_id) == []
+    assert storage.get_active_scene_key(world_id) == ""

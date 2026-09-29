@@ -54,6 +54,10 @@ def build_present_opening_schema() -> Dict[str, Any]:
                         "type": "string",
                         "description": get_prompt("opening.params.scene_tag"),
                     },
+                    "scene_name": {
+                        "type": "string",
+                        "description": get_prompt("opening.params.scene_name"),
+                    },
                     "opening_summary": {
                         "type": "string",
                         "description": get_prompt("opening.params.opening_summary"),
@@ -100,6 +104,7 @@ class OpeningSetupResult:
 
     scene_tag: str                       # 首行场景报幕文本（如 '事务所 - 雨后下午'）
     narrative_directive: str             # 供 Narrator 演播的开场导演手记（Markdown）
+    scene_name: str = ""                 # 开场所在地简短场景名（建档用；缺省取报幕首段）
     seeded_memories: List[str] = field(default_factory=list)  # 需预植入 RAG 的前情记忆
     summary: str = ""                    # 模组大纲提炼（驱动机制 + hook）
     turn_num: int = 0                    # 开场固定落在 Turn 0
@@ -147,6 +152,11 @@ def _extract_opening_setup(
     if not narrative:
         narrative = fallback
     scene = str(args.get("scene_tag") or "").strip()
+    scene_name = str(args.get("scene_name") or "").strip()
+    if not scene_name and scene:
+        # 状态：模型漏填 scene_name 时降级取报幕首段（'阿诺兹堡 - 事务所 - 雨后' → '阿诺兹堡'）
+        scene_name = scene.split("-")[0].strip()
+        logger.warning("Opening 未产出 scene_name，降级取报幕首段: %s", scene_name)
     summary = str(args.get("opening_summary") or "").strip()
     mems = args.get("seeded_memories") or []
     if isinstance(mems, list):
@@ -165,6 +175,7 @@ def _extract_opening_setup(
     return OpeningSetupResult(
         scene_tag=scene,
         narrative_directive=narrative,
+        scene_name=scene_name,
         seeded_memories=mems,
         summary=summary,
     )
@@ -291,6 +302,36 @@ async def run_opening_setup(
 # ====================================================================
 
 
+async def _open_scene(storage, world_id: str, setup: OpeningSetupResult, *, llm=None, tier=None) -> None:
+    """开场即建档（设计稿第十一节裁决 2）：写 scene_notes 并切活跃场景指针。
+
+    失败降级：建档是增强项（装配层对无手记有占位兑底，Director 后续 switch_scene 会补建），
+    故任何失败只记 warning 不抛————否则模型给的开场场景名在模组里恰好检索不到时，
+    整个世界创建都会被拖垮，而开场契约本身已经产出。
+    """
+    if llm is None:
+        logger.warning("开场未配置 LLM，跳过建档（装配将显示暂无场景手记）")
+        return
+    if not setup.scene_name:
+        logger.warning("开场未产出场景名，跳过建档（装配将显示暂无场景手记）")
+        return
+    from src.agent.scene import orchestrate_scene
+
+    world = storage.get_world(world_id) or {}
+    try:
+        await orchestrate_scene(
+            storage,
+            llm,
+            tier,
+            world_id,
+            setup.scene_name,
+            module_name=world.get("module_name") or "",
+            turn_num=0,
+        )
+    except Exception as e:  # noqa: BLE001  建档降级：不阻断开场（见函数 docstring）
+        logger.warning("开场建档失败，已降级继续: %s: %s", type(e).__name__, e)
+
+
 async def run_opening_narration(
     storage,
     world_id: str,
@@ -343,6 +384,7 @@ async def run_opening_narration(
 
     # 副作用后置：三件套——落 Turn 0、seed 前情记忆、标记已固化防二次提炼
     try:
+        await _open_scene(storage, world_id, setup, llm=llm, tier=tier)
         storage.commit_turn(
             world_id,
             0,
