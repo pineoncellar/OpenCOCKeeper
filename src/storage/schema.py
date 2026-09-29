@@ -2,13 +2,63 @@
 """
 @File     :   schema.py
 @Desc     :   存储层建表 DDL 迁移，经 db.migrate() 按 user_version 顺序应用
-@Note     :   单库多世界；entities/recent_turns/chat_history_all 均外键关联
+@Note     :   单库多世界；entities/recent_turns/chat_history_all/scene_notes 均外键关联
              world_state，ON DELETE CASCADE 保证删世界时级联清理，杜绝孤儿数据；
-             迁移 1 为 world_state 补充 global_recap 宏观前情提要列
+             迁移 1 为 world_state 补充 global_recap 宏观前情提要列；
+             迁移 9 为 callable（ALTER 无 IF NOT EXISTS，需先 PRAGMA 预检）
 """
 
-# 迁移脚本：每个元素是一组单条 SQL 语句，列表索引即 schema 版本号
-MIGRATIONS: list[list[str]] = [
+from __future__ import annotations
+
+import sqlite3
+
+from ..core.db import Migration
+
+
+# ====================================================================
+# 迁移 9：场景手记表 + 活跃场景软状态
+# ====================================================================
+
+
+def _migrate_scene_notes(conn: sqlite3.Connection) -> None:
+    """建 scene_notes 表并给 world_state 补 active_scene_key 列。
+
+    冷热双列：base_note / clues / arrival_snapshot 为冷（仅 Archivist 写，
+    回档不抹）；revealed_clues 为热（随 state_diff 第四分区 scene_clues 逆向撤销）。
+    active_scene_key 对齐 combat_runtime 范式——程序权威软状态，整块读写、
+    不进 state_diff；因 ALTER TABLE 无 IF NOT EXISTS，先 PRAGMA 预检以兼容
+    已手动补过列的旧库（否则每次启动都抛 duplicate column name）。
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS scene_notes (
+            world_id         TEXT NOT NULL,
+            scene_key        TEXT NOT NULL,
+            scene_name       TEXT NOT NULL DEFAULT '',
+            base_note        TEXT NOT NULL DEFAULT '',
+            clues            TEXT NOT NULL DEFAULT '[]',
+            revealed_clues   TEXT NOT NULL DEFAULT '[]',
+            arrival_snapshot TEXT NOT NULL DEFAULT '',
+            updated_at_turn  INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (world_id, scene_key),
+            FOREIGN KEY (world_id) REFERENCES world_state(world_id) ON DELETE CASCADE
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_scene_notes_world ON scene_notes(world_id)"
+    )
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(world_state)")}
+    if "active_scene_key" not in existing:  # 状态：残留库预检，已存在则跳过 ALTER
+        conn.execute(
+            "ALTER TABLE world_state ADD COLUMN active_scene_key TEXT NOT NULL DEFAULT ''"
+        )
+
+
+# 迁移脚本：每个元素是一组单条 SQL 语句或一个 callable(conn)，列表索引即 schema 版本号
+# 新迁移只能 append 到本列表**末尾**——序号有断档（迁移 7 被已回退的设计占用），
+# 插空档会让既有库（版本号已推进）永远不执行该迁移
+MIGRATIONS: list[Migration] = [
     # 迁移 0：四张核心表 + 索引
     [
         """
@@ -111,4 +161,7 @@ MIGRATIONS: list[list[str]] = [
     [
         "ALTER TABLE world_state ADD COLUMN combat_runtime TEXT NOT NULL DEFAULT '{}'",
     ],
+    # 迁移 9：scene_notes 场景手记表 + world_state.active_scene_key 活跃场景软状态
+    # （callable，内部 CREATE IF NOT EXISTS 与 PRAGMA 预检，见文件上方 _migrate_scene_notes）
+    _migrate_scene_notes,
 ]

@@ -64,6 +64,25 @@ def _decode_turn(row: sqlite3.Row) -> dict:
     return result
 
 
+def _decode_scene_note(row: sqlite3.Row) -> dict:
+    """场景手记行解码：clues / revealed_clues 两个 JSON 列还原为结构。"""
+    result = dict(row)
+    result["clues"] = cjson.loads_or(result.get("clues")) or []
+    result["revealed_clues"] = cjson.loads_or(result.get("revealed_clues")) or []
+    return result
+
+
+def _dedupe(values: List[str]) -> List[str]:
+    """解锁清单去重且保序（重复项对程序无意义，只会让 diff 噪音变大）。"""
+    seen: set = set()
+    out: List[str] = []
+    for value in values:
+        if value not in seen:
+            seen.add(value)
+            out.append(value)
+    return out
+
+
 # ============================================
 # Storage 门面
 # ============================================
@@ -118,6 +137,7 @@ class Storage:
         global_flags: Optional[Dict[str, Any]] = None,
         global_recap: str = "",
         status: str = WORLD_STATUS_ACTIVE,
+        active_scene_key: str = "",
     ) -> dict:
         """确保世界存在（不存在则创建），返回当前世界状态。
 
@@ -134,8 +154,9 @@ class Storage:
         with self._db.transaction() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO world_state "
-                "(world_id, player_ids, game_phase, global_flags, global_recap, module_name, status) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "(world_id, player_ids, game_phase, global_flags, global_recap, module_name, "
+                "status, active_scene_key) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     world_id,
                     cjson.dumps(player_ids or []),
@@ -144,6 +165,7 @@ class Storage:
                     global_recap,
                     module_name,
                     status,
+                    active_scene_key or "",
                 ),
             )
         world = self.get_world(world_id)
@@ -186,6 +208,7 @@ class Storage:
         global_recap: Optional[str] = None,
         status: Optional[str] = None,
         combat_runtime: Optional[Dict[str, Any]] = None,
+        active_scene_key: Optional[str] = None,
     ) -> dict:
         """部分更新世界状态；传入 None 的字段保持不变。
 
@@ -225,6 +248,10 @@ class Storage:
         if combat_runtime is not None:
             sets.append("combat_runtime = ?")
             params.append(cjson.dumps(combat_runtime))
+        if active_scene_key is not None:
+            # 传空串表示清空（玩家处于无场景概念的过渡态）
+            sets.append("active_scene_key = ?")
+            params.append(active_scene_key or "")
         if sets:
             params.append(world_id)
             with self._db.transaction() as conn:
@@ -244,6 +271,103 @@ class Storage:
         return self.update_world(world_id, combat_runtime=cc or {}
                 )
         return self.get_world(world_id)
+
+    # ============================================
+    # 场景手记与活跃场景（冷热双列）
+    # ============================================
+
+    def get_scene_note(self, world_id: str, scene_key: str) -> Optional[dict]:
+        """读取单个场景手记（clues/revealed_clues 已解码）；不存在返回 None。"""
+        with self._db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM scene_notes WHERE world_id = ? AND scene_key = ?",
+                (world_id, scene_key),
+            ).fetchone()
+        return _decode_scene_note(row) if row else None
+
+    def list_scene_notes(self, world_id: str) -> List[dict]:
+        """列出某世界全部场景手记（按 scene_key 升序，导出与 Inspector 用）。"""
+        with self._db.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM scene_notes WHERE world_id = ? ORDER BY scene_key",
+                (world_id,),
+            ).fetchall()
+        return [_decode_scene_note(r) for r in rows]
+
+    def upsert_scene_note(
+        self,
+        world_id: str,
+        scene_key: str,
+        *,
+        scene_name: str = "",
+        base_note: str = "",
+        clues: Optional[List[dict]] = None,
+        arrival_snapshot: str = "",
+        updated_at_turn: int = 0,
+        revealed_clues: Optional[List[str]] = None,
+    ) -> dict:
+        """写入/刷新场景手记：冷列（底稿与门禁）与热列（解锁清单）一次落库。
+
+        revealed_clues 传 None 表示本次不改动该列——重审刷新底稿时既有解锁记录
+        必须原样保留（热状态只能经本参数或 set_revealed_clues 变更）。
+        """
+        if not scene_key:
+            raise ValueError("scene_key 不能为空")  # 状态：空 key 会写出无法被指向的孤儿行
+        self._require_world(world_id)
+        with self._db.transaction() as conn:
+            existing = conn.execute(
+                "SELECT revealed_clues FROM scene_notes WHERE world_id = ? AND scene_key = ?",
+                (world_id, scene_key),
+            ).fetchone()
+            if revealed_clues is None:
+                revealed = (cjson.loads_or(existing["revealed_clues"]) or []) if existing else []
+            else:
+                revealed = _dedupe(revealed_clues)
+            conn.execute(
+                "INSERT INTO scene_notes "
+                "(world_id, scene_key, scene_name, base_note, clues, revealed_clues, "
+                "arrival_snapshot, updated_at_turn) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(world_id, scene_key) DO UPDATE SET "
+                "scene_name = excluded.scene_name, base_note = excluded.base_note, "
+                "clues = excluded.clues, revealed_clues = excluded.revealed_clues, "
+                "arrival_snapshot = excluded.arrival_snapshot, "
+                "updated_at_turn = excluded.updated_at_turn",
+                (
+                    world_id,
+                    scene_key,
+                    scene_name,
+                    base_note,
+                    cjson.dumps(clues or []),
+                    cjson.dumps(revealed),
+                    arrival_snapshot,
+                    int(updated_at_turn),
+                ),
+            )
+        return self.get_scene_note(world_id, scene_key)
+
+    def set_revealed_clues(
+        self, world_id: str, scene_key: str, revealed: List[str]
+    ) -> bool:
+        """整体覆写某场景的解锁清单；场景行不存在返回 False（调用方决定是否告警）。
+
+        供 state_diff 第四分区 scene_clues 的应用与回档逆向撤销使用。
+        """
+        with self._db.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE scene_notes SET revealed_clues = ? "
+                "WHERE world_id = ? AND scene_key = ?",
+                (cjson.dumps(_dedupe(revealed)), world_id, scene_key),
+            )
+        return cur.rowcount > 0
+
+    def get_active_scene_key(self, world_id: str) -> str:
+        """读取世界当前活跃场景标识；无场景概念（路途/时间跳跃）时为空串。"""
+        world = self.get_world(world_id)
+        return (world or {}).get("active_scene_key") or ""
+
+    def set_active_scene_key(self, world_id: str, key: str) -> dict:
+        """整体覆写活跃场景软状态（对齐 combat_runtime：不进 state_diff、不参与回档取反）。"""
+        return self.update_world(world_id, active_scene_key=key or "")
 
     def delete_world(self, world_id: str) -> bool:
         """删除世界及其所有实体/轮次/历史（外键级联）；返回是否删除成功。"""
