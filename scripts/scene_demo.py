@@ -202,13 +202,15 @@ async def _gate_revisit_zero_llm(
         detail += f"（超过目标 {REVISIT_TARGET_SECONDS}s）"
     if llm.count > 0 and sections <= 1:
         # 状态：全文兜底时变故锚点查询必然命中整篇，定向检索无法收敛——结构限制，不是缺陷
-        detail += f"（本模组划界 {sections} 节=全文兜底，零 LLM 档在无章节结构的模组上不可达）"    elif llm.count > 0:
+        detail += f"（本模组划界 {sections} 节=全文兜底，零 LLM 档在无章节结构的模组上不可达）"
+    elif llm.count > 0:
         # 状态：有章节结构时检索必然命中该场景自己的小节，核验按设计走模型；
         # 零 LLM 档只在“检索为空”时触发。延迟护栏已按设计稿裁决搁置，此处如实标注而非把 FAIL 说成通过
         detail += (
             f"（本模组划界 {sections} 节：检索命中该场景小节 → 按设计走模型核验；"
             "零 LLM 档仅“检索为空”时触发，延迟护栏已搁置）"
-        )    _record(results, "换措辞重返（零 LLM 快路径）", passed, detail)
+        )
+    _record(results, "换措辞重返（零 LLM 快路径）", passed, detail)
 
 
 async def _gate_false_positive(
