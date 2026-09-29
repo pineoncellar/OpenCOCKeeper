@@ -7,6 +7,7 @@
 
 import pytest
 
+from src.storage.diff import empty_diff
 from src.tools.check_and_update_stats import check_and_update_stats as check_stats
 from src.tools.commit import apply_turn_change as commit
 from src.tools.manage_tags import manage_tags as tags_tool
@@ -63,7 +64,8 @@ def test_empty_diff_still_writes_turn(storage, world_id, entity):
     # 空 diff 也安全落库（主 Agent 统一写入入口），零变更但轮次连续
     turn = commit(storage, world_id, 1, [])
     assert turn is not None
-    assert turn["state_diff"] == {"numeric_changes": {}, "tags": {}, "inventory": {}}
+    # 对齐 empty_diff() 而非字面 dict：日后新增 diff 分区不需连带改测试
+    assert turn["state_diff"] == empty_diff()
     assert storage.get_turn(world_id, 1) is not None
 
 

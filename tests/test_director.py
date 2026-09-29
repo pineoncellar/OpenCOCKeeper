@@ -11,6 +11,7 @@ import pytest
 
 from src.agent import Director, NarrativeDirective
 from src.core.exceptions import AgentLoopError
+from src.storage.diff import empty_diff
 
 
 def _seed_pc(storage, world_id, hp=10, san=58):
@@ -96,9 +97,8 @@ async def test_run_turn_empty_diff_persists_dialogue(storage, world_id, fake_llm
     fake_llm.set_response("smart", lambda messages: "观察四周，并无异样。")
     director = Director(storage, llm=fake_llm.call)
     directive = await director.run_turn(world_id, "观察四周")
-    assert directive.state_changes == {
-        "numeric_changes": {}, "tags": {}, "inventory": {},
-    }
+    # 对齐 empty_diff() 而非字面 dict：日后新增 diff 分区不需连带改测试
+    assert directive.state_changes == empty_diff()
     turn = storage.get_turn(world_id, 1)
     assert turn is not None
     assert turn["context_data"]["assistant"] == "观察四周，并无异样。"

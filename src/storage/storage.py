@@ -21,6 +21,7 @@ from ..core.exceptions import (
     WorldNotFoundError,
 )
 from ..core.ids import make_turn_id
+from ..core.log import get_logger
 from .diff import negate_diff
 from .schema import MIGRATIONS
 
@@ -35,6 +36,8 @@ _WORLD_TEXT_FIELDS = frozenset({"game_phase", "global_recap"})
 WORLD_STATUS_ACTIVE = "ACTIVE"
 WORLD_STATUS_ARCHIVED = "ARCHIVED"
 WORLD_STATUSES = frozenset({WORLD_STATUS_ACTIVE, WORLD_STATUS_ARCHIVED})
+
+logger = get_logger(__name__)
 
 
 # ============================================
@@ -766,7 +769,7 @@ class Storage:
 
     def _apply_diff(self, conn: sqlite3.Connection, world_id: str, diff: dict) -> None:
         # 数值分区：路径形如 "player_01.hp"，拆分实体与字段后增量更新
-        for path, delta in diff["numeric_changes"].items():
+        for path, delta in (diff.get("numeric_changes") or {}).items():
             entity_id, _, field = path.partition(".")
             if not entity_id or field not in _NUMERIC_COLUMNS:
                 raise StorageError(f"非法数值变更路径: {path}")
@@ -795,6 +798,25 @@ class Storage:
                     "WHERE world_id = ? AND id = ?",
                     (cjson.dumps(current), world_id, entity_id),
                 )
+        # scene_clues 分区：按场景分组读改写 revealed_clues（与 tags/inventory 同构）
+        for scene_key, holder in (diff.get("scene_clues") or {}).items():
+            row = conn.execute(
+                "SELECT revealed_clues FROM scene_notes WHERE world_id = ? AND scene_key = ?",
+                (world_id, scene_key),
+            ).fetchone()
+            if row is None:
+                # 状态：场景行不存在（手记被清理或 key 笔误）→ 跳过不中断整轮，留日志可查
+                logger.warning(
+                    "scene_clues 目标场景不存在，已跳过: world=%s scene=%s", world_id, scene_key
+                )
+                continue
+            current = cjson.loads_or(row["revealed_clues"]) or []
+            self._apply_list_diff(current, holder, "scene_clues")
+            conn.execute(
+                "UPDATE scene_notes SET revealed_clues = ? "
+                "WHERE world_id = ? AND scene_key = ?",
+                (cjson.dumps(current), world_id, scene_key),
+            )
 
     @staticmethod
     def _apply_list_diff(current: list, holder: dict, group_name: str) -> None:
