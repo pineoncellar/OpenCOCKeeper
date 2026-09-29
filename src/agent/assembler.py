@@ -44,6 +44,9 @@ class ContextBundle:
     action: Optional[str] = None        # 本轮玩家行动（原样保留）
     pc_count: int = 0                   # 实际渲染的调查员数
     recent_count: int = 0               # 实际渲染的对话轮数
+    scene_key: str = ""                 # 当前活跃场景标识（空 = 无活跃场景）
+    scene_name: str = ""                # 场景名（渲染用）
+    has_scene_note: bool = False        # 是否注入真实手记（占位时为 False）
 
     @property
     def messages(self) -> List[Dict[str, str]]:
@@ -147,8 +150,59 @@ def _render_flags(game_phase: str, flags: Dict[str, Any]) -> str:
     return "\n".join(lines) or "（暂无）"
 
 
-def _render_snapshot(world: Dict[str, Any], pcs: List[dict]) -> str:
-    """Base Snapshot 文本：前情提要 + 全局标志 + 调查员状态。"""
+def _render_clue_gates(note: Dict[str, Any]) -> str:
+    """线索门禁渲染：已解锁附 truth 摘要，未解锁只给门禁条件。
+
+    红线：未解锁条目绝不注入 truth——否则等于每轮向模型投喂未揭露真相，泄露诱导依旧存在。
+    """
+    clues = [
+        c for c in (note.get("clues") or []) if isinstance(c, dict) and c.get("id")
+    ]
+    revealed = set(note.get("revealed_clues") or [])
+    lines: List[str] = []
+    for clue in clues:
+        clue_id = str(clue["id"])
+        if clue_id in revealed:
+            truth = str(clue.get("truth") or "").strip()
+            suffix = f"：{truth}" if truth else ""
+            lines.append(f"- [已解锁] {clue_id}{suffix} —— 可自由引用")
+        elif clue.get("retired"):
+            continue  # 状态：已停用且未解锁的线索一律不暴露
+        else:
+            gate = str(clue.get("gate") or "（未标注门禁）").strip()
+            lines.append(f"- [未解锁｜门禁：{gate}] {clue_id} —— 满足门禁后调用 reveal_clue 解锁")
+    return "\n".join(lines) or "（本场景暂无门禁线索）"
+
+
+def _render_scene(
+    storage, world_id: str, active_scene_key: str
+) -> tuple[str, str, str, bool]:
+    """【场景手记】+【线索门禁】渲染；无活跃场景或手记缺失时给占位（不阻断回合）。
+
+    底稿（base_note）原样透传，程序**不解析**其 Markdown；门禁另起一段由程序拼装。
+    返回 (文本块, scene_key, scene_name, 是否真实手记)。
+    """
+    if not active_scene_key:
+        return "（暂无场景手记）", "", "", False
+    note = storage.get_scene_note(world_id, active_scene_key)
+    if note is None:
+        # 状态：指针指向已删/不存在的手记——占位兼容，不回写、不报错
+        return "（暂无场景手记）", active_scene_key, "", False
+    name = str(note.get("scene_name") or active_scene_key)
+    block = "\n".join(
+        [
+            f"【场景手记：{name}】",
+            str(note.get("base_note") or "").strip() or "（底稿为空）",
+            "",
+            "【线索门禁】（程序按 clues + revealed_clues 拼装，未解锁只给门禁条件）",
+            _render_clue_gates(note),
+        ]
+    )
+    return block, active_scene_key, name, True
+
+
+def _render_snapshot(world: Dict[str, Any], pcs: List[dict], scene_block: str = "") -> str:
+    """Base Snapshot 文本：前情提要 + 全局标志 + 调查员状态 + 当前场景手记。"""
     recap = (world.get("global_recap") or "").strip() or "（暂无前情提要）"
     section = ["【前情提要】", recap, "", "【全局标志】"]
     section.append(
@@ -160,6 +214,9 @@ def _render_snapshot(world: Dict[str, Any], pcs: List[dict]) -> str:
             section += _render_pc(pc).split("\n")
     else:
         section += ["", "【调查员状态】", "（暂无绑定调查员）"]
+    # 场景手记位置：物理快照末尾、近程对话之前（对齐设计稿第四节装配顺序）
+    if scene_block:
+        section += ["", scene_block]
     # 角色背景不随快照注入：静态人物底稿由主 Agent 经 get_pc_background 按需查询，
     # 避免每轮默认烧 token（背景故事可能为大段散文，且不随回合变化）
     return "\n".join(section)
@@ -232,7 +289,10 @@ def assemble(
         limit = int(get_settings().get("context.assembler.recent_turns", 10))
     turns = storage.get_recent_turns(world_id, limit=limit)
     pcs = _collect_pcs(storage, world_id, world.get("player_ids") or [])
-    snapshot = _render_snapshot(world, pcs)
+    scene_block, scene_key, scene_name, has_scene_note = _render_scene(
+        storage, world_id, world.get("active_scene_key") or ""
+    )
+    snapshot = _render_snapshot(world, pcs, scene_block)
     recent, recent_count = _render_recent(turns)
     prompt = _build_prompt(snapshot, recent, action)
     return ContextBundle(
@@ -243,4 +303,7 @@ def assemble(
         action=action,
         pc_count=len(pcs),
         recent_count=recent_count,
+        scene_key=scene_key,
+        scene_name=scene_name,
+        has_scene_note=has_scene_note,
     )

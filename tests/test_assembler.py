@@ -146,3 +146,91 @@ def test_assemble_missing_world(storage):
     """世界不存在：抛 WorldNotFoundError。"""
     with pytest.raises(WorldNotFoundError):
         assemble(storage, "world_does_not_exist")
+
+
+# ====================================================================
+# 场景手记与线索门禁注入（迁移 9）
+# ====================================================================
+
+
+def _seed_scene(storage, world_id, **note_overrides) -> str:
+    note = {
+        "scene_name": "玛丽家",
+        "base_note": "# 场景手记：玛丽家\n### 1. 场景风貌与公开陈设\n- 环境基调：阴冷潮湿",
+        "clues": [
+            {"id": "clue_a", "gate": "搜查衣柜内部", "truth": "衣柜里藏着血衣", "retired": False},
+            {"id": "clue_b", "gate": "侦查卧室地板", "truth": "凶手是玛丽", "retired": False},
+        ],
+        "arrival_snapshot": "双层木构旧宅，窗帘紧闭",
+        "revealed_clues": ["clue_a"],
+    }
+    note.update(note_overrides)
+    storage.upsert_scene_note(world_id, "scene_0001", **note)
+    storage.set_active_scene_key(world_id, "scene_0001")
+    return "scene_0001"
+
+
+def test_assemble_injects_scene_note_and_gates(storage, world_id):
+    """两段注入：底稿原样透传；门禁按 revealed_clues 打标，未解锁绝不注入 truth。"""
+    _seed_scene(storage, world_id)
+    bundle = assemble(storage, world_id, action="环视四周")
+    assert "【场景手记：玛丽家】" in bundle.prompt
+    assert "环境基调：阴冷潮湿" in bundle.prompt  # 底稿原样透传
+    assert "【线索门禁】" in bundle.prompt
+    assert "[已解锁] clue_a：衣柜里藏着血衣" in bundle.prompt  # 已解锁附 truth
+    assert "[未解锁｜门禁：侦查卧室地板] clue_b" in bundle.prompt
+    assert "凶手是玛丽" not in bundle.prompt  # 红线：未解锁真相绝不进上下文
+    assert bundle.has_scene_note is True
+    assert bundle.scene_key == "scene_0001"
+    assert bundle.scene_name == "玛丽家"
+
+
+def test_assemble_scene_gates_placed_before_recent(storage, world_id):
+    """注入位置：物理快照末尾、近程对话之前。"""
+    _seed_scene(storage, world_id)
+    _seed(storage, world_id, turns=3)
+    bundle = assemble(storage, world_id)
+    assert "【线索门禁】" in bundle.snapshot  # 属于快照段
+    assert "【线索门禁】" not in bundle.recent
+    first_recent_line = bundle.recent.splitlines()[0]
+    assert bundle.prompt.index("【线索门禁】") < bundle.prompt.index(first_recent_line)
+
+
+def test_assemble_placeholder_without_active_scene(storage, world_id):
+    bundle = assemble(storage, world_id)
+    assert "（暂无场景手记）" in bundle.prompt
+    assert bundle.has_scene_note is False
+    assert bundle.scene_key == ""
+
+
+def test_assemble_placeholder_when_note_missing(storage, world_id):
+    """指针指向不存在的手记：渲染占位、不抛错、不阻断回合。"""
+    storage.set_active_scene_key(world_id, "scene_9999")
+    bundle = assemble(storage, world_id)
+    assert "（暂无场景手记）" in bundle.prompt
+    assert bundle.has_scene_note is False
+    assert bundle.scene_key == "scene_9999"
+
+
+def test_assemble_retired_clue_not_injected(storage, world_id):
+    """已停用且未解锁的线索不暴露（retired 即撤下门禁）。"""
+    _seed_scene(
+        storage,
+        world_id,
+        clues=[{"id": "clue_c", "gate": "旧门禁", "truth": "旧真相", "retired": True}],
+        revealed_clues=[],
+    )
+    bundle = assemble(storage, world_id)
+    assert "clue_c" not in bundle.prompt
+    assert "旧真相" not in bundle.prompt
+
+
+def test_director_system_has_scene_discipline(storage, world_id):
+    """主 Agent 纪律：场景与线索段落就位，且不再直连 search_module。"""
+    from src.core.prompts import get_prompt
+
+    text = get_prompt("director.system")
+    assert "【场景与线索纪律】" in text
+    for token in ("switch_scene", "reveal_clue", "query_archivist", "arrival_snapshot"):
+        assert token in text
+    assert "search_module" not in text
