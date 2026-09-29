@@ -240,3 +240,6 @@ data/
 
 # 杂七杂八的
 docs/
+
+# superpowers 实施台账（scratch，勿入库）
+.superpowers/
