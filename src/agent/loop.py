@@ -50,9 +50,10 @@ def _brief_args(arguments: Optional[dict], limit: int = 60) -> str:
 ToolFunc = Callable[..., Dict[str, Any]]
 
 # 检索类工具：信息获取型调用，反复执行易陷入"永远查不够"的循环
-# 注：query_archivist 按设计稿第十四节之四暂不入列（延迟护栏搁置），
-# switch_scene 同理——现阶段允许高延迟，真实链路脚本只做调用次数观测
-_SEARCH_TOOLS = frozenset({"search_module", "query_memory", "search_rule"})
+# query_archivist 按设计稿第十节计入收敛计数，防重演 2026-08-09 的"反复检索不交卷"触顶；
+# switch_scene 不入列（第十四节之四有意搁置延迟护栏）——现阶段允许高延迟，
+# 真实链路脚本只对单轮调用次数做观测
+_SEARCH_TOOLS = frozenset({"search_module", "query_memory", "search_rule", "query_archivist"})
 
 # 检索累计次数达到该阈值后，向消息流注入收敛提示，工程侧强制引导模型交卷
 CONVERGE_HINT_AFTER = 4
@@ -319,8 +320,19 @@ def _run_reveal_clue(storage, runner: "ToolRunner", **kwargs: Any) -> dict:
     note = storage.get_scene_note(world_id, scene_key)
     if note is None:
         return {"ok": False, "error": f"场景手记不存在: {scene_key}"}
+    if clue_id in (note.get("revealed_clues") or []):
+        # 状态：已登记过则幂等返回（即便该线索后来被 retired 也不报错）
+        return {
+            "ok": True,
+            "already_revealed": True,
+            "clue_id": clue_id,
+            "summary": "该线索此前已解锁，本轮不再重复登记。",
+        }
+    # 状态：已停用且未解锁的线索不在白名单内（与装配层隐藏口径一致，防凭记忆报旧 id 解锁）
     clues = {
-        c.get("id"): c for c in (note.get("clues") or []) if isinstance(c, dict) and c.get("id")
+        c.get("id"): c
+        for c in (note.get("clues") or [])
+        if isinstance(c, dict) and c.get("id") and not c.get("retired")
     }
     clue = clues.get(clue_id)
     if clue is None:
@@ -328,13 +340,6 @@ def _run_reveal_clue(storage, runner: "ToolRunner", **kwargs: Any) -> dict:
             "ok": False,
             "error": f"线索不在本场景门禁清单内: {clue_id}",
             "allowed": sorted(clues),
-        }
-    if clue_id in (note.get("revealed_clues") or []):
-        return {
-            "ok": True,
-            "already_revealed": True,
-            "clue_id": clue_id,
-            "summary": "该线索此前已解锁，本轮不再重复登记。",
         }
     # 状态：同轮重复解锁——本轮 collected_diffs 已登记的 id 直接幂等返回
     for diff in runner.collected_diffs:

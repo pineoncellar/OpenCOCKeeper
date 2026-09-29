@@ -24,6 +24,7 @@ from src.agent.assembler import assemble
 from src.agent.pipeline import run_narrated_turn
 from src.agent.scene import orchestrate_scene
 from src.memory.fake import FakeMemory
+from src.tools.scene import match_scene
 
 DEFAULT_MODULE = "追书人.docx"
 # 首次建档闸门：设计稿裁决接受 30~90s，180s 以上视为异常
@@ -123,6 +124,17 @@ def _unrevealed_truths(storage, world_id: str) -> List[str]:
     return truths
 
 
+def _section_count(module: str) -> int:
+    """模组划界章节数：<=1 说明走了全文兜底，定向检索无法收敛到单个场景。"""
+    try:
+        from src.retrieval import build_index
+
+        return len(build_index(module).sections or [])
+    except Exception as e:  # noqa: BLE001  探测失败不影响闸门主体
+        warn(f"章节数探测失败: {type(e).__name__}: {e}")
+        return 0
+
+
 async def _seed_world(storage, world_id: str, module: str) -> None:
     storage.ensure_world(world_id, module_name=module, player_ids=["pc_01"])
     storage.create_entity(
@@ -155,21 +167,40 @@ async def _gate_first_build(storage, llm, world_id, module, scene_names, results
     return keys
 
 
-async def _gate_revisit_zero_llm(storage, llm, world_id, module, scene_name, results) -> None:
-    """换措辞重返：硬断言零 LLM 调用 + 快照逐字复用 + 时延 <10s。"""
-    before = storage.get_active_scene_key(world_id)
-    note_before = storage.get_scene_note(world_id, before) if before else None
+async def _gate_revisit_zero_llm(
+    storage, llm, world_id, module, scene_name, sections, results
+) -> None:
+    """换措辞重返：硬断言零 LLM 调用 + 快照逐字复用 + 时延 <10s（15s 为硬失败）。
+
+    快照必须与被重返的那一场地自己的存量对比（不能拿"当前活跃场景"当基准）。
+    """
+    matched = match_scene(storage.list_scene_notes(world_id), scene_name)
+    if not matched.scene_key:
+        _record(results, "换措辞重返（零 LLM 快路径）", False, f"目标场景未建档：{scene_name}")
+        return
+    note_before = storage.get_scene_note(world_id, matched.scene_key)
     llm.reset()
     started = time.perf_counter()
-    result = await orchestrate_scene(
-        storage, llm, "smart", world_id, f"回到{scene_name}", module_name=module, turn_num=2
-    )
+    try:
+        result = await orchestrate_scene(
+            storage, llm, "smart", world_id, f"回到{scene_name}",
+            module_name=module, turn_num=2,
+        )
+    except Exception as e:  # noqa: BLE001  单闸门失败不得中止整轮（后续项仍需数据）
+        _record(results, "换措辞重返（零 LLM 快路径）", False, f"{type(e).__name__}: {e}")
+        return
     elapsed = time.perf_counter() - started
     detail = f"{elapsed:.2f}s / LLM 调用 {llm.count} 次 / needs_update={result.needs_update}"
     passed = elapsed < REVISIT_HARD_FAIL_SECONDS and llm.count == 0
-    if passed and note_before is not None and result.arrival_snapshot != note_before["arrival_snapshot"]:
+    if llm.count == 0 and note_before and result.arrival_snapshot != note_before["arrival_snapshot"]:
         passed = False
-        detail += "（快照未逐字复用）"
+        detail += "（零 LLM 但快照未逐字复用）"
+    if elapsed >= REVISIT_TARGET_SECONDS:
+        passed = False
+        detail += f"（超过目标 {REVISIT_TARGET_SECONDS}s）"
+    if llm.count > 0 and sections <= 1:
+        # 状态：全文兜底时变故锚点查询必然命中整篇，定向检索无法收敛——结构限制，不是缺陷
+        detail += f"（本模组划界 {sections} 节=全文兜底，零 LLM 档在无章节结构的模组上不可达）"
     _record(results, "换措辞重返（零 LLM 快路径）", passed, detail)
 
 
@@ -194,11 +225,31 @@ async def _gate_false_positive(storage, llm, world_id, module, scene_name, trial
 
 
 async def _gate_mutation(storage, llm, world_id, module, scene_name, results) -> None:
-    """真阳漏报检测：模组内确有变故锚点的场景应判 needs_update=True。"""
+    """真阳漏报检测：模组内确有变故锚点的场景应判 needs_update=True。
+
+    先确保该场景已建档——否则 orchestrate_scene 会走首次建档（created=True、needs_update=False），
+    把闸门语义静默换成"未建档"恒 FAIL。
+    """
     if not scene_name:
         _record(results, "真阳漏报检测", None, "未指定 --mutation-scene（需人工挑一个模组里确实发生变故的场景）")
         return
+    if not match_scene(storage.list_scene_notes(world_id), scene_name).scene_key:
+        try:
+            await orchestrate_scene(
+                storage, llm, "smart", world_id, scene_name, module_name=module, turn_num=199
+            )
+            step(f"真阳样本「{scene_name}」已补建档（先有手记才能测重返）")
+        except Exception as e:  # noqa: BLE001
+            _record(results, "真阳漏报检测", False, f"样本建档失败：{type(e).__name__}: {e}")
+            return
     try:
+        # 状态：真阳需要"离场期间确实发生了事"这个输入——闸门脚本显式注入前情提要模拟它
+        # （否则核验输入里没有 Delta，模型判 false 是正确行为，闸门会误报漏检）
+        storage.update_world(
+            world_id,
+            global_recap="玩家离场期间，该处发生了命案：死者倒在地上，现场被翻动过，血迹尚未干。",
+        )
+        step("已注入离场期间变故前情（模拟 Delta），用于真阳判定")
         result = await orchestrate_scene(
             storage, llm, "smart", world_id, scene_name, module_name=module, turn_num=200
         )
@@ -277,8 +328,18 @@ async def main() -> int:
     results: List[tuple] = []
     section(f"场景手记闸门 world={world_id} module={args.module} tier={tier}")
     step(f"设置：fake={args.fake} real_memory={args.real_memory} scenes={scene_names}")
+    if not scene_names:
+        fail("未提供任何 --scene-names，无样本可测")
+        return 1
+    if args.world_id and storage.get_world(args.world_id) is not None:
+        # 状态：本脚本会在 finally 里删世界——绝不能拿已存在的真实世界当靶子
+        fail(f"--world-id {args.world_id} 已存在；脚本会清空该世界（含手记/RAG/trace），已拒绝执行")
+        return 1
     if args.fake:
         warn("--fake 模式不产生真实建档（LLM 为桩），下列建档闸门会如实 FAIL，仅验脚本管道")
+
+    sections = _section_count(args.module)
+    step(f"模组划界：{sections} 节（<=1 即全文兜底，定向检索无法收敛到单场景）")
 
     failed: List[tuple] = []
     try:
@@ -287,7 +348,9 @@ async def main() -> int:
         if not keys:
             fail("没有任何场景建档成功，后续闸门无样本可测")
         else:
-            await _gate_revisit_zero_llm(storage, llm, world_id, args.module, scene_names[0], results)
+            await _gate_revisit_zero_llm(
+                storage, llm, world_id, args.module, scene_names[0], sections, results
+            )
             await _gate_false_positive(
                 storage, llm, world_id, args.module, scene_names[0],
                 args.false_positive_trials, results,

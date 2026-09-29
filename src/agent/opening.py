@@ -384,7 +384,6 @@ async def run_opening_narration(
 
     # 副作用后置：三件套——落 Turn 0、seed 前情记忆、标记已固化防二次提炼
     try:
-        await _open_scene(storage, world_id, setup, llm=llm, tier=tier)
         storage.commit_turn(
             world_id,
             0,
@@ -399,6 +398,9 @@ async def run_opening_narration(
             await memory.seed_events(world_id, setup.seeded_memories, turn_num=0)
         storage.mark_turns_solidified(world_id, [0])
         storage.update_turn_context_data(world_id, 0, assistant=narration)
+        # 状态：建档放在三件套之后——它自身已降级为"失败只记 warning"，且放最后才不会
+        # 在落库阶段失败时留下"半开场"残留（OpeningError 承诺零残留、可干净重试）
+        await _open_scene(storage, world_id, setup, llm=llm, tier=tier)
     except Exception as e:  # noqa: BLE001  落库/植记忆失败统一转 OpeningError
         raise OpeningError(f"开场落库失败: {type(e).__name__}: {e}") from e
     return NarratedOpening(setup=setup, narration=narration)

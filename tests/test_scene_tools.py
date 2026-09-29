@@ -157,6 +157,31 @@ async def test_reveal_clue_wrong_scene_key_reports_missing(storage, world_id, sc
 # ====================================================================
 
 
+async def test_reveal_clue_rejects_retired_unrevealed(storage, world_id, scene_note):
+    """已停用且未解锁的线索不在白名单内：装配已隐藏它，白名单也必须一致拒绝。"""
+    storage.upsert_scene_note(
+        world_id,
+        SCENE_B,
+        scene_name="老宅书房",
+        clues=[_clue("clue_r"), {**_clue("clue_old"), "retired": True}],
+    )
+    runner = build_default_runner(storage)
+    out = await runner.execute(
+        "reveal_clue", {"clue_id": "clue_old", "scene_key": SCENE_B}, world_id=world_id, turn_num=1
+    )
+    assert out["ok"] is False
+    assert out["allowed"] == ["clue_r"]
+    assert runner.collected_diffs == []
+
+
+def test_search_tools_include_query_archivist():
+    """设计稿第十节：query_archivist 必须计入收敛计数（防反复检索不交卷）；switch_scene 维持搁置。"""
+    from src.agent.loop import _SEARCH_TOOLS
+
+    assert "query_archivist" in _SEARCH_TOOLS
+    assert "switch_scene" not in _SEARCH_TOOLS
+
+
 async def test_switch_scene_without_llm_returns_readable_error(storage, world_id):
     runner = build_default_runner(storage)  # 缺省 llm=None
     out = await runner.execute(

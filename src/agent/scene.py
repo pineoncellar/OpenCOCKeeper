@@ -19,7 +19,7 @@ from ..core.exceptions import SceneError
 from ..core.log import get_logger
 from ..core.prompts import get_prompt
 from ..retrieval import search_module_async
-from ..tools.scene import SceneMatch, match_scene
+from ..tools.scene import SceneMatch, match_scene, normalize_scene_name
 from ..webui.trace_engine import get_trace_bus, make_archivist_progress_event
 
 logger = get_logger(__name__)
@@ -143,11 +143,33 @@ def _next_scene_key(storage, world_id: str) -> str:
     return f"scene_{index:04d}"
 
 
-async def _retrieve(world_id: str, module_name: str, query: str, top_k: int = 3) -> str:
-    """模组定向检索：章节命中 + 全文兜底（后者由检索层自身的空划界兑底保证）。"""
+def _mentions(hit, name: str) -> bool:
+    """命中片段（标题或正文）是否真的提到该场景名（规范化后子串包含）。
+
+    用于卡住"只靠泛词重叠就建手记"的路径——拿无关段落当该场景的证据，
+    等于逼着模型拿不相干的原文写场景手记。
+    """
+    needle = normalize_scene_name(name)
+    if not needle:
+        return True
+    text = f"{hit.section.title or ''}\n{hit.section.content or ''}"
+    return needle in normalize_scene_name(text)
+
+
+async def _retrieve(
+    world_id: str, module_name: str, query: str, top_k: int = 3, require_name: str = ""
+) -> str:
+    """模组定向检索：章节命中 + 全文兜底（后者由检索层自身的空划界兑底保证）。
+
+    require_name 非空时只保留"确实提到该场景"的片段；因为还要先过滤再取，
+    此处把 top_k 放宽到至少 5，避免目标场景落在原始 top_k 之外被误判为查空。
+    """
     hits = await search_module_async(
-        query, module_name or None, world_id=world_id, top_k=top_k
+        query, module_name or None, world_id=world_id,
+        top_k=max(top_k, 5) if require_name else top_k,
     )
+    if require_name:
+        hits = [h for h in hits if _mentions(h, require_name)]
     return "\n\n".join(
         f"【{h.section.title or '原文'}】\n{h.section.content}" for h in hits
     )
@@ -207,15 +229,16 @@ async def _build(
     storage, llm, tier, world_id: str, target: str, module_name: str, turn_num: int
 ) -> SceneSwitchResult:
     """首次建档：定向检索模组 → 生成底稿/门禁/入口快照 → 落库并切换活跃场景。"""
-    context = await _retrieve(
-        world_id, module_name, f"{target} 场景 描写 环境 陈设 入口 外观", top_k=3
-    )
-    if not context:
-        raise SceneError(f"模组中未找到场景「{target}」的相关内容（检索为空）")
-    # 状态：建档需通读模组 + 一次 smart 调用，先行发布中间态（前端等待可见）
+    # 状态：检索前先发中间态——首次对无缓存模组检索会先付一次划界调用，那段等待也要可见
     await _publish(
         "build", f"档案官正在检索模组，整理「{target}」的场景手记…", world_id, turn_num
     )
+    context = await _retrieve(
+        world_id, module_name, f"{target} 场景 描写 环境 陈设 入口 外观",
+        top_k=3, require_name=target,
+    )
+    if not context:
+        raise SceneError(f"模组中未找到场景「{target}」的相关内容（检索为空）")
     body = f"{get_prompt('scene.orchestrate')}\n\n【场景名】{target}\n\n【模组原文】\n{context}"
     data = _parse_json(await _ask(llm, tier, "scene.system", body))
 
@@ -258,8 +281,12 @@ async def _revisit(
         raise SceneError(f"场景手记不存在：{scene_key}")
     scene_name = note["scene_name"] or scene_key
 
+    await _publish(
+        "precheck", f"档案官正在核验「{scene_name}」是否有阶段变故…", world_id, turn_num
+    )
     anchor = await _retrieve(
-        world_id, module_name, f"{scene_name} {_CHANGE_QUERY_SUFFIX}", top_k=2
+        world_id, module_name, f"{scene_name} {_CHANGE_QUERY_SUFFIX}",
+        top_k=2, require_name=scene_name,
     )
     if not anchor:
         storage.set_active_scene_key(world_id, scene_key)
@@ -273,9 +300,6 @@ async def _revisit(
         )
 
     delta = (storage.get_world(world_id) or {}).get("global_recap") or "（暂无）"
-    await _publish(
-        "precheck", f"档案官正在核验「{scene_name}」是否有阶段变故…", world_id, turn_num
-    )
     body = (
         f"{get_prompt('scene.precheck')}\n\n"
         f"【场景名】{scene_name}\n\n"

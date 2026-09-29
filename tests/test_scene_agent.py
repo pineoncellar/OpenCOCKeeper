@@ -223,6 +223,28 @@ async def test_orchestrate_scene_retrieval_empty_rejected(storage, world_id):
     assert storage.list_scene_notes(world_id) == []
 
 
+async def test_retrieve_requires_scene_name_in_text(storage, world_id):
+    """定向检索必须校验命中片段确实提到该场景——否则拿无关段落建手记等于让模型写脑补稿。"""
+    from src.agent.scene import _retrieve
+
+    hit = await _retrieve(world_id, "test_module.docx", "测试模组 场景 描写", top_k=3)
+    assert hit  # 同一查询本身能命中测试模组
+    filtered = await _retrieve(
+        world_id, "test_module.docx", "测试模组 场景 描写", top_k=3, require_name="玛丽家"
+    )
+    assert filtered == ""  # 命中片段没提「玛丽家」→ 不算该场景的证据
+
+
+async def test_build_rejects_name_absent_from_section(storage, world_id):
+    """只有泛词重叠、场景名根本没出现在片段里时，建档必须拒绝。"""
+    fake = FakeLLM(responses={TIER: _build_payload()})
+    with pytest.raises(SceneError):
+        await orchestrate_scene(
+            storage, fake.call, TIER, world_id, "测试模组的书", module_name="test_module.docx"
+        )
+    assert storage.list_scene_notes(world_id) == []
+
+
 # ====================================================================
 # 重返核验
 # ====================================================================
