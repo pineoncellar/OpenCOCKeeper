@@ -20,6 +20,7 @@ from ..core.log import get_logger
 from ..core.prompts import get_prompt
 from ..retrieval import search_module_async
 from ..tools.scene import SceneMatch, match_scene
+from ..webui.trace_engine import get_trace_bus, make_archivist_progress_event
 
 logger = get_logger(__name__)
 
@@ -152,6 +153,13 @@ async def _retrieve(world_id: str, module_name: str, query: str, top_k: int = 3)
     )
 
 
+async def _publish(stage: str, message: str, world_id: str, turn_num: int) -> None:
+    """发一条档案官中间态事件：让首次建档的 30~90s 等待对玩家可见。"""
+    await get_trace_bus().publish(
+        make_archivist_progress_event(stage, message, world_id=world_id, turn_num=turn_num)
+    )
+
+
 async def _ask(llm, tier: Optional[str], system_key: str, body: str) -> str:
     """单次 LLM 抽取（无工具闭环）；失败抛 SceneError，不返回半成品。"""
     messages = [
@@ -204,6 +212,10 @@ async def _build(
     )
     if not context:
         raise SceneError(f"模组中未找到场景「{target}」的相关内容（检索为空）")
+    # 状态：建档需通读模组 + 一次 smart 调用，先行发布中间态（前端等待可见）
+    await _publish(
+        "build", f"档案官正在检索模组，整理「{target}」的场景手记…", world_id, turn_num
+    )
     body = f"{get_prompt('scene.orchestrate')}\n\n【场景名】{target}\n\n【模组原文】\n{context}"
     data = _parse_json(await _ask(llm, tier, "scene.system", body))
 
@@ -261,6 +273,9 @@ async def _revisit(
         )
 
     delta = (storage.get_world(world_id) or {}).get("global_recap") or "（暂无）"
+    await _publish(
+        "precheck", f"档案官正在核验「{scene_name}」是否有阶段变故…", world_id, turn_num
+    )
     body = (
         f"{get_prompt('scene.precheck')}\n\n"
         f"【场景名】{scene_name}\n\n"
@@ -315,6 +330,7 @@ async def quick_lookup(
     *,
     module_name: str = "",
     memory: Optional[Any] = None,
+    turn_num: int = 0,
 ) -> str:
     """单步速查：模组定向检索（+ 可选长程记忆）→ 一次性抽取 100~200 字事实切片。
 
@@ -333,6 +349,7 @@ async def quick_lookup(
             logger.debug("query_archivist 记忆召回失败：%s", e)
     if not context and not memories:
         raise SceneError("模组与记忆中均未找到与该问题相关的内容（明确报空）")
+    await _publish("lookup", f"档案官正在速查：{question}", world_id, turn_num)
     body = (
         f"{get_prompt('scene.quick_lookup')}\n\n"
         f"【问题】{question}\n\n"

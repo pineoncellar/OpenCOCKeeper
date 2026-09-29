@@ -355,6 +355,10 @@ class TraceViewer {
                     // 状态：演播文本落位，渲染结束时并入双 Agent 对比区
                     this._currentNarration = (event.data || {}).narration || '';
                     break;
+                case 'archivist_progress':
+                    // 状态：档案官中间态（建档/核验/快查进行中）——让 30~90s 等待可见
+                    this._renderArchivistProgress(event);
+                    break;
             }
         }
 
@@ -506,6 +510,16 @@ class TraceViewer {
         const node = document.createElement('div');
         node.className = 'chain-node converge';
         node.textContent = `收敛 — ${data.reason || ''} (工具调用: ${data.tool_calls_count || 0})`;
+        this.chainEl.appendChild(node);
+        this.chainNodes.push(node);
+    }
+
+    _renderArchivistProgress(event) {
+        // 状态：档案官中间态卡片——该事件类型必须在此显式分支，否则被 switch 静默丢弃
+        const data = event.data || {};
+        const node = document.createElement('div');
+        node.className = 'chain-node archivist';
+        node.textContent = `档案官[${data.stage || '?'}] — ${data.message || ''}`;
         this.chainEl.appendChild(node);
         this.chainNodes.push(node);
     }

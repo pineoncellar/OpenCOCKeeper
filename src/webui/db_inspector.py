@@ -60,6 +60,9 @@ async def api_list_worlds(request: web.Request) -> web.Response:
     for w in worlds:
         w_id = w["world_id"]
         entities = storage.get_entities(w_id)
+        notes = storage.list_scene_notes(w_id)
+        active = w.get("active_scene_key") or ""
+        current = next((n for n in notes if n["scene_key"] == active), None)
         result.append(
             {
                 "world_id": w_id,
@@ -68,6 +71,11 @@ async def api_list_worlds(request: web.Request) -> web.Response:
                 "global_recap": (w.get("global_recap") or "")[:120],
                 "entity_count": len(entities),
                 "player_ids": w.get("player_ids") or [],
+                # 场景手记（迁移 9）：当前活跃场景名 + 手记数 + 底稿摘要
+                "active_scene_key": active,
+                "scene_name": (current or {}).get("scene_name", ""),
+                "scene_count": len(notes),
+                "scene_note": ((current or {}).get("base_note") or "")[:120],
             }
         )
     return web.json_response({"worlds": result})
@@ -82,6 +90,8 @@ async def api_get_world(request: web.Request) -> web.Response:
         return _err(404, "WorldNotFound", f"世界不存在: {w_id}")
     recent = storage.get_recent_turns(w_id, limit=1)
     world["recent_summary"] = _turn_summary(recent[-1]) if recent else None
+    # 全量场景手记（含门禁与解锁进度），供数据剖析器查看
+    world["scene_notes"] = storage.list_scene_notes(w_id)
     return web.json_response({"world": world})
 
 

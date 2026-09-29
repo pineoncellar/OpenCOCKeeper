@@ -411,6 +411,7 @@ async def _run_query_archivist(
         kwargs.get("query") or "",
         module_name=world.get("module_name") or "",
         memory=memory,
+        turn_num=int(kwargs.get("turn_num") or 0),
     )
     return {"ok": True, "fact": fact}
 

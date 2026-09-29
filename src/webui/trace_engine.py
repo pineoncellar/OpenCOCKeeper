@@ -37,12 +37,17 @@ class TraceEvent:
       converge      — 闭环收敛/收尾工具命中
       directive     — Director 交卷提取的导演手记（narrative_directive）
       narration     — Narrator 演播的玩家可见叙事文本
+      archivist_progress — 档案官中间态（建档/核验/快查进行中，供 30~90s 等待可见）
     """
     timestamp: str
     event_type: str
     world_id: str
     turn_num: int
     data: dict = field(default_factory=dict)
+    # 产出该事件的 Agent（director / narrator / archivist / combat）；
+    # 必须带默认值——load_turn 以 TraceEvent(**json.loads(line)) 构造，
+    # 无默认字段会让历史 JSONL 全部加载失败（坏行静默跳过 → 旧 trace 面板整体空白）
+    agent: str = ""
 
 
 # ====================================================================
@@ -244,4 +249,25 @@ def make_narration_event(
         world_id=world_id,
         turn_num=turn_num,
         data={"narration": narration},
+        agent="narrator",
+    )
+
+
+def make_archivist_progress_event(
+    stage: str,
+    message: str,
+    world_id: str = "", turn_num: int = 0,
+) -> TraceEvent:
+    """构造档案官中间态事件（stage: build / precheck / lookup）。
+
+    Archivist 的模型调用不经 run_tool_loop（请求/响应事件由上层发布），
+    故首次建档 30~90s 的等待必须在模块内显式发布，否则前端全程无提示。
+    """
+    return TraceEvent(
+        timestamp=_now(),
+        event_type="archivist_progress",
+        world_id=world_id,
+        turn_num=turn_num,
+        data={"stage": stage, "message": message},
+        agent="archivist",
     )

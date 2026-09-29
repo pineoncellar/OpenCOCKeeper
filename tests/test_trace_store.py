@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict
 
 import pytest
@@ -176,3 +177,43 @@ def test_delete_world_removes_turns_and_dir(store):
 
 def test_delete_world_missing_returns_zero(store):
     assert store.delete_world("no_such") == 0
+
+
+# ====================================================================
+# agent 字段与档案官中间态事件（迁移 9 观测面）
+# ====================================================================
+
+
+def test_load_turn_tolerates_legacy_jsonl_without_agent(store, tmp_path):
+    """历史 JSONL 无 agent 字段时仍能加载（缺省空串）——否则旧 trace 面板会整体空白。"""
+    d = tmp_path / "traces" / "world_legacy"
+    d.mkdir(parents=True)
+    legacy = {
+        "timestamp": "2026-09-01T00:00:00.000+00:00",
+        "event_type": "llm_request",
+        "world_id": "world_legacy",
+        "turn_num": 1,
+        "data": {"tier": "smart"},
+    }
+    (d / "turn-000001.jsonl").write_text(
+        json.dumps(legacy, ensure_ascii=False), encoding="utf-8"
+    )
+    events = store.load_turn("world_legacy", 1)
+    assert len(events) == 1
+    assert events[0].agent == ""
+    assert events[0].event_type == "llm_request"
+
+
+async def test_archivist_progress_event_roundtrip(store):
+    from src.webui.trace_engine import make_archivist_progress_event
+
+    await get_trace_bus().publish(
+        make_archivist_progress_event(
+            "build", "档案官正在检索模组并整理场景手记…", world_id="world_progress", turn_num=1
+        )
+    )
+    events = store.load_turn("world_progress", 1)
+    assert [e.event_type for e in events] == ["archivist_progress"]
+    assert events[0].agent == "archivist"
+    assert events[0].data["stage"] == "build"
+    assert "检索模组" in events[0].data["message"]
