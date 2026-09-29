@@ -391,7 +391,11 @@ async def _run_switch_scene(
 
 
 async def _run_query_archivist(
-    storage, llm: Optional[Any] = None, tier: Optional[str] = None, **kwargs: Any
+    storage,
+    memory: Optional[Any] = None,
+    llm: Optional[Any] = None,
+    tier: Optional[str] = None,
+    **kwargs: Any,
 ) -> dict:
     """query_archivist 工具实现：单步速查手记未覆盖的冷门事实（无嵌套工具闭环）。"""
     if llm is None:
@@ -406,6 +410,7 @@ async def _run_query_archivist(
         kwargs["world_id"],
         kwargs.get("query") or "",
         module_name=world.get("module_name") or "",
+        memory=memory,
     )
     return {"ok": True, "fact": fact}
 
@@ -495,7 +500,10 @@ def build_default_runner(
     )
     runner.register("reveal_clue", lambda **kw: _run_reveal_clue(storage, runner, **kw))
     runner.register(
-        "query_archivist", lambda **kw: _run_query_archivist(storage, llm=llm, tier=tier, **kw)
+        "query_archivist",
+        lambda **kw: _run_query_archivist(
+            storage, memory=memory, llm=llm, tier=tier, **kw
+        ),
     )
     return runner
 
