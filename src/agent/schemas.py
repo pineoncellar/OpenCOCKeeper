@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """
 @File     :   schemas.py
-@Desc     :   主 Agent 5 个原子工具的 OpenAI Function Calling schema 集中注册
+@Desc     :   原子工具的 OpenAI Function Calling schema 集中注册（主 Agent 清单与开场清单同源）
 @Note     :   注入参数剥离——world_id / turn_num 由调度器运行时注入，不暴露给模型填写，
              杜绝跨世界/错轮次；check_and_update_stats 复用 src.tools.schemas 的
-             parameters 但剔除注入字段；build_tool_schemas 产出可直接喂 call_llm(tools=)
+             parameters 但剔除注入字段；build_tool_schemas 产出可直接喂 call_llm(tools=)；
+             search_module 保留在全集内（开场 Agent 按键取它），只从主 Agent 清单侧过滤
 """
 
 from __future__ import annotations
@@ -165,8 +166,54 @@ def _start_combat_schema() -> Dict[str, Any]:
     }
 
 
+def _switch_scene_schema() -> Dict[str, Any]:
+    """switch_scene 的 parameters：模型只填目标场景的自然语言名。"""
+    return {
+        "type": "object",
+        "properties": {
+            "target_scene": {
+                "type": "string",
+                "description": get_prompt("params.switch_scene.target_scene"),
+            },
+        },
+        "required": ["target_scene"],
+    }
+
+
+def _reveal_clue_schema() -> Dict[str, Any]:
+    """reveal_clue 的 parameters：模型填门禁清单内的线索 id，可选指定场景。"""
+    return {
+        "type": "object",
+        "properties": {
+            "clue_id": {
+                "type": "string",
+                "description": get_prompt("params.reveal_clue.clue_id"),
+            },
+            "scene_key": {
+                "type": "string",
+                "description": get_prompt("params.reveal_clue.scene_key"),
+            },
+        },
+        "required": ["clue_id"],
+    }
+
+
+def _query_archivist_schema() -> Dict[str, Any]:
+    """query_archivist 的 parameters：模型只填单步速查问题。"""
+    return {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": get_prompt("params.query_archivist.query"),
+            },
+        },
+        "required": ["query"],
+    }
+
+
 def build_tool_schemas() -> List[Dict[str, Any]]:
-    """返回 7 个原子工具的 OpenAI function 定义数组，供 call_llm(tools=...) 使用。
+    """返回原子工具全集的 OpenAI function 定义数组，供 call_llm(tools=...) 使用。
 
     check_and_update_stats 复用 tools.schemas 的 parameters 但剔除注入字段，
     其余工具 schema 各自独立定义；字段名与工具实现完全一致。
@@ -180,26 +227,35 @@ def build_tool_schemas() -> List[Dict[str, Any]]:
         _function("get_pc_background", _get_pc_background_schema()),
         _function("search_rule", _search_rule_schema()),
         _function("start_combat", _start_combat_schema()),
+        _function("switch_scene", _switch_scene_schema()),
+        _function("reveal_clue", _reveal_clue_schema()),
+        _function("query_archivist", _query_archivist_schema()),
     ]
+
+
+# 主 Agent 不再直连模组检索：场景与长文检索一律经 switch_scene / query_archivist；
+# 开场 Agent 仍按键取 search_module，故它必须留在全集内，只从主 Agent 清单侧过滤
+_MAIN_AGENT_EXCLUDED = frozenset({"search_module"})
 
 
 def tool_names() -> List[str]:
-    """返回 7 个原子工具的名字清单，供注册与日志使用。"""
-    return [
-        "search_module",
-        "query_memory",
-        "check_and_update_stats",
-        "manage_tags",
-        "get_pc_background",
-        "search_rule",
-        "start_combat",
-    ]
+    """原子工具全集名字清单（供注册、日志与 schema 对齐断言使用）。"""
+    return [s["function"]["name"] for s in build_tool_schemas()]
+
+
+def main_agent_tool_names() -> List[str]:
+    """主 Agent 可用工具名（全集去掉 _MAIN_AGENT_EXCLUDED）。"""
+    return [n for n in tool_names() if n not in _MAIN_AGENT_EXCLUDED]
 
 
 def build_main_agent_schemas() -> List[Dict[str, Any]]:
-    """主 Agent 完整工具清单：7 原子工具 + present_directive 收尾工具。
+    """主 Agent 完整工具清单：main_agent_tool_names() + present_directive 收尾工具。
 
     供 Director.run_turn 喂给 call_llm(tools=...)；收尾工具由闭环 stop 语义拦截，
-    不参与普通工具执行（runner 侧另有兜底 handler 防失效）。
+    不参与普通工具执行（runner 侧另有兼底 handler 防失效）。
     """
-    return [*build_tool_schemas(), build_present_directive_schema()]
+    schemas = [
+        s for s in build_tool_schemas()
+        if s["function"]["name"] not in _MAIN_AGENT_EXCLUDED
+    ]
+    return [*schemas, build_present_directive_schema()]

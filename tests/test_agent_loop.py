@@ -22,7 +22,7 @@ from src.agent import (
     build_tool_schemas,
     run_tool_loop,
 )
-from src.agent.schemas import tool_names
+from src.agent.schemas import main_agent_tool_names, tool_names
 
 
 # ====================================================================
@@ -31,16 +31,17 @@ from src.agent.schemas import tool_names
 
 
 def test_main_agent_schemas_includes_present_directive():
-    """主 Agent 工具清单：7 原子工具 + present_directive 收尾工具。"""
+    """主 Agent 工具清单：main_agent_tool_names() + present_directive 收尾工具。"""
     schemas = build_main_agent_schemas()
     names = [s["function"]["name"] for s in schemas]
-    assert len(schemas) == 8
     assert names[-1] == "present_directive"
+    # 对齐名字清单而非硬数字：日后增删工具不需连带改测试
+    assert set(names) == set(main_agent_tool_names()) | {"present_directive"}
 
 
-def test_build_tool_schemas_has_seven_tools():
+def test_build_tool_schemas_matches_tool_names():
     schemas = build_tool_schemas()
-    assert len(schemas) == 7
+    assert len(schemas) == len(tool_names())
     names = {s["function"]["name"] for s in schemas}
     assert names == set(tool_names())
 

@@ -50,6 +50,8 @@ def _brief_args(arguments: Optional[dict], limit: int = 60) -> str:
 ToolFunc = Callable[..., Dict[str, Any]]
 
 # 检索类工具：信息获取型调用，反复执行易陷入"永远查不够"的循环
+# 注：query_archivist 按设计稿第十四节之四暂不入列（延迟护栏搁置），
+# switch_scene 同理——现阶段允许高延迟，真实链路脚本只做调用次数观测
 _SEARCH_TOOLS = frozenset({"search_module", "query_memory", "search_rule"})
 
 # 检索累计次数达到该阈值后，向消息流注入收敛提示，工程侧强制引导模型交卷
@@ -293,15 +295,138 @@ def _run_start_combat(storage, runner, **kwargs: Any) -> dict:
     }
 
 
+# ====================================================================
+# 场景手记三工具（Archivist 门面）
+# ====================================================================
+
+
+def _run_reveal_clue(storage, runner: "ToolRunner", **kwargs: Any) -> dict:
+    """reveal_clue 工具实现：强白名单硬门禁 + 产出 scene_clues 增量。
+
+    clue_id 必须命中当前场景手记的 clues 清单，否则回错误镜像并附 allowed 清单（防越权解锁）；
+    命中且未解锁才产 state_diff（由 runner 抽走），命中后回填 truth 供主 Agent 演播该真相。
+    """
+    from ..storage.diff import empty_diff, record_scene_clue_change
+
+    world_id = kwargs["world_id"]
+    clue_id = str(kwargs.get("clue_id") or "").strip()
+    scene_key = str(kwargs.get("scene_key") or "").strip() or storage.get_active_scene_key(world_id)
+    if not clue_id:
+        return {"ok": False, "error": "reveal_clue 需要 clue_id"}
+    if not scene_key:
+        # 状态：过渡态（路途/时间跳跃）无活跃场景，先 switch_scene 再解锁
+        return {"ok": False, "error": "当前没有活跃场景（active_scene_key 为空），无法解锁线索"}
+    note = storage.get_scene_note(world_id, scene_key)
+    if note is None:
+        return {"ok": False, "error": f"场景手记不存在: {scene_key}"}
+    clues = {
+        c.get("id"): c for c in (note.get("clues") or []) if isinstance(c, dict) and c.get("id")
+    }
+    clue = clues.get(clue_id)
+    if clue is None:
+        return {
+            "ok": False,
+            "error": f"线索不在本场景门禁清单内: {clue_id}",
+            "allowed": sorted(clues),
+        }
+    if clue_id in (note.get("revealed_clues") or []):
+        return {
+            "ok": True,
+            "already_revealed": True,
+            "clue_id": clue_id,
+            "summary": "该线索此前已解锁，本轮不再重复登记。",
+        }
+    # 状态：同轮重复解锁——本轮 collected_diffs 已登记的 id 直接幂等返回
+    for diff in runner.collected_diffs:
+        holder = (diff.get("scene_clues") or {}).get(scene_key) or {}
+        if clue_id in (holder.get("added") or []):
+            return {
+                "ok": True,
+                "already_revealed": True,
+                "clue_id": clue_id,
+                "summary": "该线索本轮已解锁，无需重复登记。",
+            }
+    state_diff = empty_diff()
+    record_scene_clue_change(state_diff, scene_key, clue_id)
+    return {
+        "ok": True,
+        "scene_key": scene_key,
+        "clue_id": clue_id,
+        "truth": clue.get("truth", ""),
+        "summary": f"已解锁线索 {clue_id}（门禁：{clue.get('gate', '')}）",
+        "state_diff": state_diff,
+    }
+
+
+async def _run_switch_scene(
+    storage, llm: Optional[Any] = None, tier: Optional[str] = None, **kwargs: Any
+) -> dict:
+    """switch_scene 工具实现：交给 Archivist 建档/重返核验，回权威入口快照。
+
+    建档需读模组并调 LLM 抽取场景手记，故依赖 llm/tier（由 Director 透传）；
+    未配置时回可读错误镜像（不抛），由主 Agent 改用 query_archivist 或直接交卷。
+    """
+    if llm is None:
+        return {"ok": False, "error": "switch_scene 未配置 LLM（建档需要模型抽取场景手记）"}
+    from src.agent.scene import orchestrate_scene
+
+    world = storage.get_world(kwargs["world_id"]) or {}
+    result = await orchestrate_scene(
+        storage,
+        llm,
+        tier,
+        kwargs["world_id"],
+        kwargs.get("target_scene") or "",
+        module_name=world.get("module_name") or "",
+        turn_num=int(kwargs.get("turn_num") or 0),
+    )
+    return {
+        "ok": True,
+        "scene_key": result.scene_key,
+        "scene_name": result.scene_name,
+        "arrival_snapshot": result.arrival_snapshot,
+        "needs_update": result.needs_update,
+        "created": result.created,
+    }
+
+
+async def _run_query_archivist(
+    storage, llm: Optional[Any] = None, tier: Optional[str] = None, **kwargs: Any
+) -> dict:
+    """query_archivist 工具实现：单步速查手记未覆盖的冷门事实（无嵌套工具闭环）。"""
+    if llm is None:
+        return {"ok": False, "error": "query_archivist 未配置 LLM（单步抽取需要模型）"}
+    from src.agent.scene import quick_lookup
+
+    world = storage.get_world(kwargs["world_id"]) or {}
+    fact = await quick_lookup(
+        storage,
+        llm,
+        tier,
+        kwargs["world_id"],
+        kwargs.get("query") or "",
+        module_name=world.get("module_name") or "",
+    )
+    return {"ok": True, "fact": fact}
+
+
 def build_default_runner(
-    storage, memory: Optional[Any] = None, rng: Optional[object] = None
+    storage,
+    memory: Optional[Any] = None,
+    rng: Optional[object] = None,
+    llm: Optional[Any] = None,
+    tier: Optional[str] = None,
 ) -> ToolRunner:
-    """构造注册了 6 个原子工具的 ToolRunner。
+    """构造注册原子工具的 ToolRunner。
 
     storage: Storage 门面；memory: Memory 门面（query_memory 用，可为 None）；
-    rng: 测试注入的确定骰序（透传给 check_and_update_stats）。
-    除 search_module/query_memory/search_rule 三个检索工具外均为纯计算不写库，
+    rng: 测试注入的确定骰序（透传给 check_and_update_stats）；
+    llm / tier: 场景手记（switch_scene / query_archivist）建档所需模型与档位，
+    由 Director 透传；缺省 None 时这两个工具回可读错误镜像。
+    除 search_module/query_memory/search_rule/switch_scene/query_archivist 外均为纯计算不写库，
     state_diff 收集在 runner.collected_diffs；search_rule 为纯只读零副作用。
+    search_module 仍注册但不在主 Agent schema 内（见 schemas._MAIN_AGENT_EXCLUDED）——
+    它只服务开场 Agent 与既有检索回归用例，Director 侧改由场景工具承担。
     """
     from src.tools.check_and_update_stats import check_and_update_stats as _stats
     from src.tools.manage_tags import manage_tags as _tags
@@ -365,6 +490,13 @@ def build_default_runner(
     runner.register("get_pc_background", lambda **kw: _run_pc_background_tool(storage, **kw))
     runner.register("search_rule", _run_search_rule_tool)
     runner.register("start_combat", lambda **kw: _run_start_combat(storage, runner, **kw))
+    runner.register(
+        "switch_scene", lambda **kw: _run_switch_scene(storage, llm=llm, tier=tier, **kw)
+    )
+    runner.register("reveal_clue", lambda **kw: _run_reveal_clue(storage, runner, **kw))
+    runner.register(
+        "query_archivist", lambda **kw: _run_query_archivist(storage, llm=llm, tier=tier, **kw)
+    )
     return runner
 
 

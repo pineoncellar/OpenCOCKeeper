@@ -94,7 +94,8 @@ class Director:
         )
         bundle = assemble(self._storage, world_id, action=action)
         runner = build_default_runner(
-            self._storage, memory=self._memory, rng=self._rng
+            self._storage, memory=self._memory, rng=self._rng,
+            llm=self._llm, tier=self._tier,
         )
         # 状态：注册收尾工具兜底 handler（stop 收敛失效时的无害落点）
         runner.register(PRESENT_DIRECTIVE_NAME, _accept_directive)

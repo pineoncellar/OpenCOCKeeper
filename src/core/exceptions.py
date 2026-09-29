@@ -91,6 +91,14 @@ class OpeningError(OpenCOCKeeperError):
     """
 
 
+class SceneError(OpenCOCKeeperError):
+    """场景手记（Archivist）失败：建档/重返核验的检索或 LLM 抽取失败、场景 key 冲突等。
+
+    无静默降级——失败即不写半截手记、不切 active_scene_key，由主 Agent 决定重试或
+    改用 query_archivist 兜底；工具层把它转成错误镜像回填模型，不中断闭环。
+    """
+
+
 class EndingError(OpenCOCKeeperError):
     """终局收尾失败：终局演播 / 终局叙事落库 / 全盘固化 / 终局快照 / 世界归档任一步失败。
 
