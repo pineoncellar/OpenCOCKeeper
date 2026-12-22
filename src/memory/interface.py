@@ -3,7 +3,8 @@
 @File     :   interface.py
 @Desc     :   记忆门面：只暴露"固化"与"搜索"两个核心接口，底层 RAG 后端可替换
 @Note     :   固化=从 recent_turns 未固化轮次提炼原子事件写 RAG（微观）+
-             融合旧前情提要刷新 global_recap 写回 SQLite（宏观）；
+             融合旧前情提要刷新 global_recap 写回 SQLite（宏观）+
+             结合旧侧写与玩家真实发言平滑刷新 table_profile（风格侧写）；
              搜索=带 world_id 强制过滤的 Top-K 语义召回，绝不掺硬数值；
              backend 需实现 MemoryBackend 协议（见 backend.py），测试走 fake.py
 """
@@ -70,11 +71,12 @@ class ConsolidateResult:
     turns_solidified: List[int] = field(default_factory=list)
     events_written: int = 0
     recap_updated: bool = False
+    profile_updated: bool = False
 
     @property
     def ok(self) -> bool:
-        """本次固化是否产出了任何内容（写了事件或刷新了 recap）。"""
-        return self.events_written > 0 or self.recap_updated
+        """本次固化是否产出了任何内容（写了事件或刷新了 recap / 玩家风格侧写）。"""
+        return self.events_written > 0 or self.recap_updated or self.profile_updated
 
     def brief(self) -> dict:
         """轻量摘要，供日志使用。"""
@@ -83,6 +85,7 @@ class ConsolidateResult:
             "turns": self.turns_solidified,
             "events": self.events_written,
             "recap": self.recap_updated,
+            "profile": self.profile_updated,
         }
 
 
@@ -108,6 +111,7 @@ class Memory:
         llm=None,
         tier: Optional[str] = None,
         recap_max_chars: int = 500,
+        profile_max_chars: int = 250,
     ) -> None:
         # backend 缺省构建真实 Mem0 后端；环境未就绪（缺 embedding 端点）时构造期即抛清晰错误
         if backend is None:
@@ -123,6 +127,7 @@ class Memory:
             tier or get_settings().get("memory.rag.llm_tier", "standard")
         )
         self._recap_max_chars = int(recap_max_chars)
+        self._profile_max_chars = int(profile_max_chars)
 
     @staticmethod
     def _resolve_llm():
@@ -155,12 +160,14 @@ class Memory:
             return result  # 状态：无增量，直接返回
 
         turn_nums = [t["turn_num"] for t in turns]
-        # 第一步：LLM 计算全部前置，任一失败立即抛 MemoryOperationError，
-        # 此时未写 RAG / 未写 recap / 未标记进度，整批可干净重试  # 状态：LLM 计算
+        # 状态：LLM 计算——先提炼事件，再融合 recap，最后归纳玩家风格侧写；
+        # 任一失败立即抛 MemoryOperationError，此时未写 RAG / 未写 SQLite / 未标记进度，
+        # 整批可干净重试
         events = await self._extract_events(turns, world_id=world_id)  # 微观：提炼原子事件
         new_recap = await self._compose_recap(world_id, events)  # 宏观：生成前情提要
+        new_profile = await self._compose_table_profile(world_id, turns)  # 风格：平滑刷新侧写
 
-        # 第二步：副作用写入——写 RAG 原子事件、写回 global_recap、标记固化进度
+        # 状态：副作用写入——先写 RAG 原子事件，再写回 global_recap 与侧写，最后标记固化进度
         batch_location = _first_location(turns)
         self._backend.add_events(
             events,
@@ -168,11 +175,16 @@ class Memory:
             batch_turn_nums=turn_nums,
             location=batch_location,
         )
-        self._storage.update_world(world_id, global_recap=new_recap)
+        self._storage.update_world(
+            world_id,
+            global_recap=new_recap,
+            **({"table_profile": new_profile} if new_profile is not None else {}),
+        )
         self._storage.mark_turns_solidified(world_id, turn_nums)
 
         result.events_written = len(events)
         result.recap_updated = True
+        result.profile_updated = new_profile is not None
         result.turns_solidified = turn_nums
         return result
 
@@ -370,6 +382,39 @@ class Memory:
             raise MemoryOperationError("宏观 recap 生成了空白内容")
         return text
 
+    async def _compose_table_profile(
+        self, world_id: str, turns: List[dict]
+    ) -> Optional[str]:
+        """结合旧侧写与近期玩家真实发言，平滑生成新的玩家风格侧写（纯计算，不落库）。
+
+        本批轮次无真实玩家发言（空 user 或 [KP 主动结团] 机械轮）时返回 None，
+        表示本次不改侧写、保留旧值；LLM 失败或返回空白时抛 MemoryOperationError，
+        由调用方在副作用阶段统一写回，保证失败时不留半截状态。
+        """
+        dialogue = _render_player_dialogue(turns)
+        if not dialogue:
+            return None  # 状态：无真实玩家发言，保留原侧写不动
+        world = self._storage.get_world(world_id)
+        old_profile = (world or {}).get("table_profile") or ""
+        # 状态：每次动态读配置（热重载生效）后按占位符填充
+        prompt = get_prompt("memory.table_profile").format(
+            max=self._profile_max_chars, old=old_profile, dialogue=dialogue
+        )
+        result = await self._llm(
+            self._tier, [{"role": "user", "content": prompt}], world_id=world_id,
+        )
+        if not result.is_ok:
+            raise MemoryOperationError(
+                f"玩家风格侧写生成失败(tier={self._tier}): {result.error}"
+            )
+        text = (result.text or "").strip()
+        if not text:
+            raise MemoryOperationError("玩家风格侧写生成了空白内容")
+        limit = max(1, int(self._profile_max_chars))
+        if len(text) > limit:
+            text = text[:limit].rstrip()
+        return text
+
     # ---- 内部：校验 ----
 
     def _require_world(self, world_id: str) -> None:
@@ -427,6 +472,30 @@ def _first_location(turns: List[dict]) -> Optional[str]:
         if isinstance(ctx, dict) and ctx.get("location"):
             return str(ctx["location"])
     return None
+
+
+def _render_player_dialogue(turns: List[dict]) -> str:
+    """抽取一批轮次里的真实玩家发言与对应互动，过滤机械轮。
+
+    空 user、[KP 主动结团] 与（战斗轮自动推进）属系统机械轮，不代表玩家偏好，直接跳过；
+    有真实发言时连同本轮守秘人回应一起渲染，供侧写归纳互动风格。
+    """
+    blocks: List[str] = []
+    for turn in turns:
+        ctx = turn.get("context_data") or {}
+        if not isinstance(ctx, dict):
+            continue
+        user = str(ctx.get("user") or "").strip()
+        if not user or user in {"[KP 主动结团]", "（战斗轮自动推进）"}:
+            continue  # 状态：机械轮无真实玩家发言，跳过
+        num = turn.get("turn_num")
+        head = f"第{num}轮" if num is not None else "本批"
+        lines = [f"{head} 玩家：{user}"]
+        assistant = str(ctx.get("assistant") or ctx.get("kp") or "").strip()
+        if assistant:
+            lines.append(f"{head} 守秘人：{assistant}")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
 
 
 def _parse_events(text: str) -> List[Dict[str, Any]]:

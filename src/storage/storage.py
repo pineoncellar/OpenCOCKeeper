@@ -30,7 +30,7 @@ _NUMERIC_COLUMNS = frozenset({"hp", "hp_max", "mp", "mp_max", "san", "san_max"})
 _JSON_COLUMNS = frozenset({"attributes_and_skills", "inventory", "tags", "background"})
 _TEXT_COLUMNS = frozenset({"type", "name", "occupation"})
 _WORLD_JSON_FIELDS = frozenset({"player_ids", "global_flags", "combat_runtime"})
-_WORLD_TEXT_FIELDS = frozenset({"game_phase", "global_recap"})
+_WORLD_TEXT_FIELDS = frozenset({"game_phase", "global_recap", "table_profile"})
 
 # 世界生命周期状态：ACTIVE 可游玩 / ARCHIVED 已结团归档（只读、Worker 跳过）
 WORLD_STATUS_ACTIVE = "ACTIVE"
@@ -141,6 +141,7 @@ class Storage:
         global_recap: str = "",
         status: str = WORLD_STATUS_ACTIVE,
         active_scene_key: str = "",
+        table_profile: str = "",
     ) -> dict:
         """确保世界存在（不存在则创建），返回当前世界状态。
 
@@ -148,7 +149,8 @@ class Storage:
         强制约束：创建世界必须绑定 data/modules 下已存在的模组文件，
         缺省/空串/文件不存在一律抛 ModuleFileMissingError 且世界不创建
         （文件校验在事务前）；已存在的世界保持 INSERT OR IGNORE 幂等语义，
-        换绑走 update_world。combat_runtime 战场切片为软状态，新建世界默认为空。
+        换绑走 update_world。combat_runtime 战场切片为软状态，新建世界默认为空；
+        table_profile 为玩家风格侧写初始文本，缺省空串。
         """
         from ..module.loader import resolve as resolve_module
         resolve_module(module_name)  # 强制必填：非空 + 白名单 + 文件存在  # 状态：绑定校验
@@ -158,8 +160,8 @@ class Storage:
             conn.execute(
                 "INSERT OR IGNORE INTO world_state "
                 "(world_id, player_ids, game_phase, global_flags, global_recap, module_name, "
-                "status, active_scene_key) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "status, active_scene_key, table_profile) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     world_id,
                     cjson.dumps(player_ids or []),
@@ -169,6 +171,7 @@ class Storage:
                     module_name,
                     status,
                     active_scene_key or "",
+                    table_profile or "",
                 ),
             )
         world = self.get_world(world_id)
@@ -212,6 +215,7 @@ class Storage:
         status: Optional[str] = None,
         combat_runtime: Optional[Dict[str, Any]] = None,
         active_scene_key: Optional[str] = None,
+        table_profile: Optional[str] = None,
     ) -> dict:
         """部分更新世界状态；传入 None 的字段保持不变。
 
@@ -219,7 +223,8 @@ class Storage:
         传空串可解绑；global_recap 是宏观记忆固化写回的全局前情提要，
         传空串可主动清空，传 None 表示本次不改动；status 传值须为
         ACTIVE/ARCHIVED 之一，终局收尾据此把世界置为归档；
-        combat_runtime 传 dict 即整体覆写战场切片（软状态，仅读取覆盖不参与回档）。
+        combat_runtime 传 dict 即整体覆写战场切片（软状态，仅读取覆盖不参与回档）；
+        table_profile 传字符串（含空串）即更新玩家风格侧写，传 None 不改动。
         """
         self._require_world(world_id)
         from ..module.loader import resolve as resolve_module
@@ -255,6 +260,10 @@ class Storage:
             # 传空串表示清空（玩家处于无场景概念的过渡态）
             sets.append("active_scene_key = ?")
             params.append(active_scene_key or "")
+        if table_profile is not None:
+            # 状态：传空串表示清空侧写；None 已在上面跳过，保持原值不动
+            sets.append("table_profile = ?")
+            params.append(table_profile)
         if sets:
             params.append(world_id)
             with self._db.transaction() as conn:
@@ -921,11 +930,11 @@ class Storage:
         scenes = list(data.get("scene_notes") or [])  # 状态：旧存档无该键，按空处理
         with self._db.transaction() as conn:
             # 世界行：world_id 改写，其余列保留（含迁移列 global_recap/module_name/status/
-            # combat_runtime/active_scene_key——显式列清单，漏列会静默回落默认值）
+            # combat_runtime/active_scene_key/table_profile——显式列清单，漏列会静默回落默认值）
             wcols = [
                 "world_id", "player_ids", "game_phase", "global_flags", "created_at",
                 "global_recap", "module_name", "status", "combat_runtime",
-                "active_scene_key",
+                "active_scene_key", "table_profile",
             ]
             wvals = [
                 world_id,
@@ -938,6 +947,7 @@ class Storage:
                 world.get("status", "ACTIVE"),
                 world.get("combat_runtime", "{}"),
                 world.get("active_scene_key", ""),
+                world.get("table_profile", ""),
             ]
             conn.execute(
                 f"INSERT INTO world_state ({', '.join(wcols)}) "

@@ -69,6 +69,7 @@ async def api_list_worlds(request: web.Request) -> web.Response:
                 "status": w.get("status", "ACTIVE"),
                 "module_name": w.get("module_name"),
                 "global_recap": (w.get("global_recap") or "")[:120],
+                "table_profile": (w.get("table_profile") or "")[:120],
                 "entity_count": len(entities),
                 "player_ids": w.get("player_ids") or [],
                 # 场景手记（迁移 9）：当前活跃场景名 + 手记数 + 底稿摘要

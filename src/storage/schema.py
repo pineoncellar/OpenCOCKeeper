@@ -5,7 +5,7 @@
 @Note     :   单库多世界；entities/recent_turns/chat_history_all/scene_notes 均外键关联
              world_state，ON DELETE CASCADE 保证删世界时级联清理，杜绝孤儿数据；
              迁移 1 为 world_state 补充 global_recap 宏观前情提要列；
-             迁移 9 为 callable（ALTER 无 IF NOT EXISTS，需先 PRAGMA 预检）
+             迁移 9 与迁移 10 为 callable（ALTER 无 IF NOT EXISTS，需先 PRAGMA 预检）
 """
 
 from __future__ import annotations
@@ -52,6 +52,24 @@ def _migrate_scene_notes(conn: sqlite3.Connection) -> None:
     if "active_scene_key" not in existing:  # 状态：残留库预检，已存在则跳过 ALTER
         conn.execute(
             "ALTER TABLE world_state ADD COLUMN active_scene_key TEXT NOT NULL DEFAULT ''"
+        )
+
+
+# ============================================
+# 迁移 10：玩家风格侧写列
+# ============================================
+
+
+def _migrate_table_profile(conn: sqlite3.Connection) -> None:
+    """给 world_state 补 table_profile 玩家风格侧写列。
+
+    因 ALTER TABLE 无 IF NOT EXISTS，先 PRAGMA 预检以兼容已手动补过列的旧库，
+    重复 migrate 保持幂等。
+    """
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(world_state)")}
+    if "table_profile" not in existing:  # 状态：残留库预检，已存在则跳过 ALTER
+        conn.execute(
+            "ALTER TABLE world_state ADD COLUMN table_profile TEXT NOT NULL DEFAULT ''"
         )
 
 
@@ -164,4 +182,7 @@ MIGRATIONS: list[Migration] = [
     # 迁移 9：scene_notes 场景手记表 + world_state.active_scene_key 活跃场景软状态
     # （callable，内部 CREATE IF NOT EXISTS 与 PRAGMA 预检，见文件上方 _migrate_scene_notes）
     _migrate_scene_notes,
+    # 迁移 10：world_state.table_profile 玩家风格侧写（后台双轨固化写回的自然语言侧写）
+    # （callable，内部先 PRAGMA 预检再 ALTER，见文件上方 _migrate_table_profile）
+    _migrate_table_profile,
 ]

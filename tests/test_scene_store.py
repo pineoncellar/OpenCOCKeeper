@@ -46,7 +46,7 @@ def test_migration_9_creates_scene_notes_schema(storage, tmp_db):
     }
     assert "active_scene_key" in world_cols
     assert "idx_scene_notes_world" in indexes
-    assert tmp_db.user_version() == 9
+    assert tmp_db.user_version() == 10
 
 
 def test_migration_9_tolerates_leftover_column(tmp_path):
@@ -56,7 +56,7 @@ def test_migration_9_tolerates_leftover_column(tmp_path):
     with db.transaction() as conn:
         conn.execute("PRAGMA user_version = 8")  # 状态：模拟版本落后但结构已含该列的残留库
     Storage(db=db)  # 预检命中则不再 ALTER
-    assert db.user_version() == 9
+    assert db.user_version() == 10
 
 
 # ====================================================================
