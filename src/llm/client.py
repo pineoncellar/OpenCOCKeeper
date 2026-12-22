@@ -89,6 +89,26 @@ def _build_api_url(base_url: str) -> str:
     return f"{base_url}/v1/chat/completions"
 
 
+def _build_headers(provider_config: Dict, world_id: str = "") -> Dict[str, str]:
+    """构建请求头：鉴权、可选自定义 header_* 透传，以及 OpenCode Go 会话路由头。"""
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {provider_config['api_key']}",
+    }
+    for key, value in provider_config.items():
+        if key.startswith("header_") and value:
+            header_name = key[len("header_"):].replace("_", "-")
+            headers[header_name] = str(value)
+    base_url = str(provider_config.get("base_url") or "").lower()
+    # 状态：OpenCode Go 订阅端点要求 x-opencode-session 头用于前缀缓存与会话路由
+    if ("opencode.ai/zen/go" in base_url or "opencode.ai/inference/go" in base_url) and not any(
+        k.lower() == "x-opencode-session" for k in headers
+    ):
+        session_key = (world_id or "default").strip() or "default"
+        headers["x-opencode-session"] = f"open-cockeeper-{session_key}"
+    return headers
+
+
 def _parse_tool_calls(raw: list | None) -> list[dict] | None:
     """把 API 返回的 tool_calls 归一化为 [{id, name, arguments: dict}]；无则返回 None。
 
@@ -188,10 +208,7 @@ async def call_llm(
     # 状态：请求/响应的结构化 trace 事件由上层（run_tool_loop / Narrator）发布，
     # 本层不写独立文本日志，避免与结构化 trace 重复
     api_url = _build_api_url(provider_config["base_url"])
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {provider_config['api_key']}",
-    }
+    headers = _build_headers(provider_config, world_id=world_id)
     body = {
         "model": model_config["model_name"],
         "messages": messages,
@@ -388,10 +405,7 @@ async def call_llm_stream(
 
     # 状态：请求/响应的结构化 trace 事件由上层发布，本层不写独立文本日志
     api_url = _build_api_url(provider_config["base_url"])
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {provider_config['api_key']}",
-    }
+    headers = _build_headers(provider_config, world_id=world_id)
     body = {
         "model": model_config["model_name"],
         "messages": messages,
