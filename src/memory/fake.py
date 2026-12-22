@@ -28,6 +28,36 @@ from .interface import (
 # ============================================
 
 
+def _normalize_import_record(record: Any) -> Optional[Dict[str, Any]]:
+    """归一化单条导入记忆：兼容 Fake 自有格式与真实 Mem0 的 payload 包装。"""
+    if not isinstance(record, dict):
+        return None
+    item = dict(record)
+    payload = item.get("payload")
+    if isinstance(payload, dict):
+        # 状态：真实 Mem0 导出把正文与业务元数据收在 payload 内
+        if not item.get("text"):
+            text = payload.get("memory") or payload.get("data") or payload.get("text")
+            if text:
+                item["text"] = text
+        if item.get("turn_num") is None:
+            if payload.get("turn_num") is not None:
+                item["turn_num"] = payload.get("turn_num")
+            elif payload.get("turn") is not None:
+                item["turn_num"] = payload.get("turn")
+        for key in ("location", "ending_type", "tag"):
+            if item.get(key) is None and payload.get(key) is not None:
+                item[key] = payload.get(key)
+    if item.get("turn_num") is None and item.get("turn") is not None:
+        item["turn_num"] = item.get("turn")
+    # 状态：补齐缺省键，防止后续 search_topk 与 delete_since 下标直取抛 KeyError
+    if item.get("turn_num") is None:
+        item["turn_num"] = None
+    if item.get("location") is None:
+        item["location"] = None
+    return item if item.get("text") else None
+
+
 class FakeMemoryBackend:
     """内存版记忆后端：写入按世界分桶，搜索用关键词包含命中打分。
 
@@ -143,8 +173,17 @@ class FakeMemoryBackend:
         return [dict(item) for item in self._store.get(world_id, [])]
 
     def import_rag(self, records: List[dict], world_id: str) -> int:
-        """清空该世界桶后按存档记录重建，返回条数。"""
-        bucket = [dict(r) for r in records if r.get("text")]
+        """清空该世界桶后按存档记录重建，兼容真实 Mem0 的 payload 包装格式。"""
+        bucket = []
+        for record in records or []:
+            item = _normalize_import_record(record)
+            if item is None:
+                continue  # 状态：无正文记录直接跳过，不占序号
+            if not item.get("id"):
+                # 状态：真实 Mem0 点编号缺失时按本地自增补齐，并推进序号避免后续撞号
+                self._seq += 1
+                item["id"] = f"mem_{self._seq}"
+            bucket.append(item)
         if bucket:
             self._store[world_id] = bucket
         else:
