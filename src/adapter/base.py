@@ -196,8 +196,8 @@ class AbstractAdapter(ABC):
             return await self._handle_memory_cmd(cmd.strip(), sid)
         if low.startswith("/card"):
             return await self._handle_card_cmd(cmd.strip(), sid)
-        if low in ("/module", "/module list", "/module ls"):
-            return await self._handle_module_cmd(sid)
+        if low.startswith("/module"):
+            return await self._handle_module_cmd(cmd.strip(), sid)
         return OutboundMessage.system_msg(f"未知命令: {cmd}（输入 /help 查看用法）", level="warn", session_id=sid)
 
     # ============================================
@@ -857,21 +857,100 @@ class AbstractAdapter(ABC):
     # 模组列表命令
     # ============================================
 
-    async def _handle_module_cmd(self, sid: str) -> OutboundMessage:
-        """列出 data/modules 下可绑定的模组文件，供 /world start 选择。"""
-        from src.module.loader import list_modules
+    async def _handle_module_cmd(self, cmd: str, sid: str) -> OutboundMessage:
+        """处理 /module 系列命令：list / import / regenerate / show / blueprint。"""
+        from src.agent.module_importer import (
+            get_module_blueprint_text,
+            import_module,
+            load_module_blueprint,
+        )
+        from src.module.loader import list_modules, resolve_fuzzy
 
-        mods = list_modules()
-        if not mods:
+        parts = cmd.split(maxsplit=2)
+        sub = parts[1].strip().lower() if len(parts) > 1 else "list"
+        if len(parts) == 1 and parts[0].strip().lower() != "/module":
+            sub = ""
+
+        if sub in ("list", "ls"):
+            mods = list_modules()
+            if not mods:
+                return OutboundMessage.system_msg(
+                    "data/modules 目录为空。请先把模组原文（pdf/docx）放入该目录，"
+                    "或使用 /module import <路径> 导入。",
+                    level="warn", session_id=sid,
+                )
+            lines = [f"可用模组 ({len(mods)} 个):"]
+            for m in mods:
+                # 状态：逐模组附带大纲归档状态标记，便于玩家判断是否需要 import
+                has_blueprint = bool(get_module_blueprint_text(m.module_name))
+                mark = "[已生成大纲]" if has_blueprint else "[未生成大纲]"
+                lines.append(f"  {m.module_name}  ({m.size} 字节)  {mark}")
+            lines.append("使用 /world start <世界ID> 创建世界，或 /module show <模组名> 查看大纲。")
+            return OutboundMessage.system_msg("\n".join(lines), session_id=sid)
+
+        if sub in ("import", "regenerate"):
+            arg = parts[2].strip() if len(parts) > 2 else ""
+            if not arg:
+                return OutboundMessage.system_msg(
+                    f"用法: /module {sub} <模组名或路径>\n"
+                    f"用 /module list 查看可选模组。",
+                    level="warn", session_id=sid,
+                )
+            try:
+                # 状态：导入/重生成统一强制刷新大纲，LLM 失败由 ModuleImportError 上报
+                result = await import_module(arg, regenerate=True, llm=self.llm)
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"模组大纲生成失败 source={arg}: {e}")
+                return OutboundMessage.system_msg(
+                    f"模组大纲生成失败: {type(e).__name__}: {e}",
+                    level="error", session_id=sid,
+                )
+            preview = result.macro_blueprint.strip()
+            if len(preview) > 200:
+                preview = preview[:200] + "…"
             return OutboundMessage.system_msg(
-                "data/modules 目录为空。请先把模组原文（pdf/docx/md）放入该目录。",
-                level="warn", session_id=sid,
+                f"模组大纲已生成: {result.module_name}\n"
+                f"大纲字数: {result.char_count}\n"
+                f"大纲预览:\n{preview}",
+                session_id=sid,
             )
-        lines = [f"可用模组 ({len(mods)} 个):"]
-        for m in mods:
-            lines.append(f"  {m.module_name}  ({m.size} 字节)")
-        lines.append("使用 /world start <世界ID> 创建世界。")
-        return OutboundMessage.system_msg("\n".join(lines), session_id=sid)
+
+        if sub in ("show", "blueprint"):
+            arg = parts[2].strip() if len(parts) > 2 else ""
+            if not arg:
+                return OutboundMessage.system_msg(
+                    "用法: /module show <模组名>\n用 /module list 查看可选模组。",
+                    level="warn", session_id=sid,
+                )
+            try:
+                path = resolve_fuzzy(arg)
+            except Exception as e:  # noqa: BLE001
+                return OutboundMessage.system_msg(
+                    f"模组不存在: {arg}（{type(e).__name__}: {e}）",
+                    level="error", session_id=sid,
+                )
+            module_name = path.name
+            blueprint = load_module_blueprint(module_name)
+            text = str((blueprint or {}).get("macro_blueprint") or "").strip()
+            if not blueprint or not text:
+                # 状态：老模组未生成大纲时给出显式生成指引，不隐式触发 LLM
+                return OutboundMessage.system_msg(
+                    f"模组 {module_name} 尚未生成全局故事大纲。\n"
+                    f"可用 /module import {module_name} 生成。",
+                    level="warn", session_id=sid,
+                )
+            return OutboundMessage.system_msg(
+                f"模组 {module_name} 全局故事大纲:\n\n{text}", session_id=sid,
+            )
+
+        return OutboundMessage.system_msg(
+            "用法:\n"
+            "  /module list                    - 列出可绑定的模组文件与大纲状态\n"
+            "  /module import <路径或模组名>   - 导入模组并提炼全局故事大纲\n"
+            "  /module regenerate <模组名>     - 重新生成库内模组的全局故事大纲\n"
+            "  /module show <模组名>           - 查看已归档的全局故事大纲",
+            level="warn", session_id=sid,
+        )
 
 
 # ============================================
@@ -893,7 +972,10 @@ _HELP_TEXT = (
     "  /world save <存档名>      - 全量存档当前世界（空参或 list 查看存档列表）\n"
     "  /world archive             - 主动结团（BD 软结局）并归档当前世界\n"
     "  /world delete <世界ID>     - 删除世界（级联 + RAG 清理）\n"
-    "  /module list               - 列出可绑定的模组文件\n"
+    "  /module list               - 列出可绑定的模组文件与大纲状态\n"
+    "  /module import <路径或模组名> - 导入模组并提炼全局故事大纲\n"
+    "  /module regenerate <模组名> - 重新生成库内模组的全局故事大纲\n"
+    "  /module show <模组名>      - 查看已归档的全局故事大纲\n"
     "======= 角色卡 =======\n"
     "  /card import <来源>        - 导入 xlsx 角色卡到种子库（路径或 data/cards 内文件名）\n"
     "  /card list                 - 列出种子库中的候选角色\n"

@@ -61,13 +61,15 @@ def create_adapter(
 # ============================================
 
 
-async def run_app(*, storage: Optional[Storage] = None, memory=None, worker=None) -> int:
+async def run_app(
+    *, storage: Optional[Storage] = None, memory=None, worker=None, llm: Any = None
+) -> int:
     """进程主入口：preflight -> 构建运行时 -> 后台 Worker + WebUI 常驻 -> 退出清理。
 
     终端不再接收任何输入（CLI REPL 已移除）：交互一律走 WebUI 调试窗口，
     终端仅由 logging 输出日志；退出靠 Ctrl-C / Ctrl-Break 置退出事件，
     随后优雅停止 WebUI / Worker / Memory，返回进程退出码。
-    storage / memory / worker 可注入（测试可传 fake），缺省自动构建真实运行时；
+    storage / memory / worker / llm 可注入（测试可传 fake），缺省自动构建真实运行时；
     preflight 失败返回 1 中止，除非 config.adapter.preflight 关闭。
     """
     settings = get_settings()
@@ -92,7 +94,7 @@ async def run_app(*, storage: Optional[Storage] = None, memory=None, worker=None
     if get_settings().get("webui.enabled", True):
         from src.webui.server import start_background as _start_webui
         webui_started = await _start_webui(
-            storage=storage, memory=memory, worker=worker,
+            storage=storage, memory=memory, worker=worker, llm=llm,
         )
 
     # 状态：终端不接收输入——注册退出信号常驻等待。

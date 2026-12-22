@@ -50,6 +50,10 @@ class UnsupportedFormatError(OpenCOCKeeperError):
     """模组文件格式不受支持：扩展名不在解析器白名单内（如 v1 未接 pdf/docx）。"""
 
 
+class ModuleImportError(OpenCOCKeeperError):
+    """模组导入或全局故事大纲提炼失败。"""
+
+
 class EmptyUpdateError(OpenCOCKeeperError):
     """状态更新输入三段（检定/数值/背包）全空，无任何可执行操作。"""
 

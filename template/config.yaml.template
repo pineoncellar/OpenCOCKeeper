@@ -106,6 +106,12 @@ context:
   archivist:
     llm_tier: "smart"              # 建档 / 核验 / 快查统一档（对齐 Director）
     temperature: 0.3                # 手记需结构化稳定输出，压低发散
+  # 模组导入器（Module Importer）：长文本切片提炼与合并的模型档位
+  module_importer:
+    llm_tier: "smart"              # 导入档（对齐 Director）
+    temperature: 0.3                # 提炼需结构化稳定输出，压低发散
+    max_input_chars: 24000          # 单次直接送入模型的最大字符数
+    chunk_chars: 12000              # 超长文本的切片字符数
 
 # ------------------------------------------------------------
 # 适配器层

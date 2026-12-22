@@ -1,11 +1,11 @@
-#- encoding: utf-8 -#
-#
-# @File     :   server.py
-# @Desc     :   WebUI 统一启动入口 — aiohttp.web 应用
-# @Note     :   支持两种启动方式：独立入口（uv run python -m src.webui.server）与
-#              后台嵌入（start_background 被 runtime 调用，与 CLI 同事件循环共存）。
-#              config 配置段为 webui.enabled / webui.host / webui.port / webui.static_dir
-#
+# -*- coding: utf-8 -*-
+"""
+@File     :   server.py
+@Desc     :   WebUI 统一启动入口 — aiohttp.web 应用
+@Note     :   支持两种启动方式：独立入口（uv run python -m src.webui.server）与
+             后台嵌入（start_background 被 runtime 调用，与 CLI 同事件循环共存）。
+             config 配置段为 webui.enabled / webui.host / webui.port / webui.static_dir
+"""
 
 from __future__ import annotations
 
@@ -31,6 +31,12 @@ from .prompt_manager import (
     api_save_prompts,
     api_save_prompts_raw,
     api_validate_prompts,
+)
+from .module_manager import (
+    api_get_module_blueprint,
+    api_import_module,
+    api_list_modules,
+    api_regenerate_module_blueprint,
 )
 from .db_inspector import (
     api_delete_world,
@@ -128,17 +134,19 @@ def create_app(
     storage: Any = None,
     memory: Any = None,
     worker: Any = None,
+    llm: Any = None,
 ) -> web.Application:
     """构造 aiohttp.web 应用，注册路由与静态文件服务。
 
-    storage / memory / worker 注入到 app 状态（app["storage"] 等），
-    供 db_inspector 处理器取用；缺省 None 时数据底座 API 返回明确错误。
+    storage / memory / worker / llm 注入到 app 状态（app["storage"] 等），
+    供 db_inspector 与 module_manager 处理器取用；缺省 None 时相应 API 返回明确错误。
     """
     app = web.Application()
     # 状态：依赖注入到 app 状态，处理器经 request.app 访问
     app["storage"] = storage
     app["memory"] = memory
     app["worker"] = worker
+    app["llm"] = llm
 
     # 状态：根路由 — 直接返回 index.html，避免 aiohttp 目录列表
     static_dir = _resolve_static_dir()
@@ -178,6 +186,14 @@ def create_app(
     app.router.add_post("/api/config/validate", api_validate_config)
     app.router.add_post("/api/config/save", api_save_config)
 
+    # 状态：模组管理 API（导入、列表、大纲查看与一键重生成）
+    app.router.add_get("/api/modules", api_list_modules)
+    app.router.add_get("/api/modules/{name}/blueprint", api_get_module_blueprint)
+    app.router.add_post("/api/modules/import", api_import_module)
+    app.router.add_post(
+        "/api/modules/{name}/regenerate", api_regenerate_module_blueprint
+    )
+
     # 状态：Phase 3.5 提示词管理 API（保存即热重载，与 config 的"重启生效"不同）
     app.router.add_get("/api/prompts", api_get_prompts)
     app.router.add_get("/api/prompts/raw", api_get_prompts_raw)
@@ -210,11 +226,12 @@ async def start_background(
     storage: Any = None,
     memory: Any = None,
     worker: Any = None,
+    llm: Any = None,
 ) -> bool:
     """在后台启动 WebUI 服务，与当前事件循环共存。
 
     先读 config.webui.enabled 判断是否启用，再读 host/port 启动；
-    storage / memory / worker 注入数据底座 API（Phase 2 世界剖析/回档）；
+    storage / memory / worker / llm 注入数据底座 API 与模组导入；
     返回 True 表示已启动，False 表示未启用。
     """
     settings = get_settings()
@@ -224,7 +241,7 @@ async def start_background(
     host = str(settings.get("webui.host", "127.0.0.1"))
     port = int(settings.get("webui.port", 8080))
 
-    app = create_app(storage=storage, memory=memory, worker=worker)
+    app = create_app(storage=storage, memory=memory, worker=worker, llm=llm)
     global _runner
     _runner = web.AppRunner(app)
     await _runner.setup()
