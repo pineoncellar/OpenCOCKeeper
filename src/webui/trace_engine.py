@@ -36,6 +36,7 @@ class TraceEvent:
       tool_result   — 工具执行返回后（含 result 摘要）
       converge      — 闭环收敛/收尾工具命中
       directive     — Director 交卷提取的导演手记（narrative_directive）
+      context_budget — Director 装配完成后的四层 Token 预算观测
       narration     — Narrator 演播的玩家可见叙事文本
       archivist_progress — 档案官中间态（建档/核验/快查进行中，供 30~90s 等待可见）
     """
@@ -235,6 +236,31 @@ def make_directive_event(
         world_id=world_id,
         turn_num=turn_num,
         data={"directive": directive},
+    )
+
+
+def make_context_budget_event(
+    token_budget: dict,
+    *,
+    scene_key: str = "",
+    has_blueprint: bool = False,
+    has_table_profile: bool = False,
+    world_id: str = "",
+    turn_num: int = 0,
+) -> TraceEvent:
+    """构造上下文 Token 预算事件：记录四层估算、总计与静态层命中标记。"""
+    return TraceEvent(
+        timestamp=_now(),
+        event_type="context_budget",
+        world_id=world_id,
+        turn_num=turn_num,
+        data={
+            "token_budget": dict(token_budget),
+            "scene_key": scene_key,
+            "has_blueprint": bool(has_blueprint),
+            "has_table_profile": bool(has_table_profile),
+        },
+        agent="director",
     )
 
 

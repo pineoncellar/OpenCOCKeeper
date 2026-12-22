@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, List, Optional
 
 from src.core.config import get_settings
@@ -131,6 +132,7 @@ def build_narrator_messages(
     checks_text: Optional[str] = None,
     ending: bool = False,
     combat: bool = False,
+    table_profile: str = "",
 ) -> List[dict]:
     """构造 Narrator 的 system + user 消息，可直接喂 llm。
 
@@ -139,7 +141,8 @@ def build_narrator_messages(
     checks_text 已给则跳过内部渲染；action 为本轮玩家行动；
     ending=True 时改用 NARRATOR_ENDING_SYSTEM 终局演播契约，并注入【结局类型】；
     combat=True 时改用战斗专用演播契约（去场景报幕、短句高密度、聚焦行动主体），
-    且 action 为 None 表示本轮由 NPC 自主行动（不交还主动权）。
+    且 action 为 None 表示本轮由 NPC 自主行动（不交还主动权）；
+    table_profile 非空时注入【玩家风格侧写】，供演播调节笔触快慢与情感克制度。
     """
     handoff = (directive.narrative_directive or "").strip() or "（本轮无手记）"
     if recent_text is None:
@@ -153,7 +156,14 @@ def build_narrator_messages(
         system = get_prompt("narrator.combat_system")
     else:
         system = get_prompt("narrator.system")
-    user = [f"【叙事决策大纲】\n{handoff}", f"【检定结果权威区】\n{checks_text}", f"【近程对话历史】\n{recent_text}"]
+    user = [f"【叙事决策大纲】\n{handoff}"]
+    profile = (table_profile or "").strip()
+    if profile:
+        user.append(f"【玩家风格侧写】\n{profile}")
+    user += [
+        f"【检定结果权威区】\n{checks_text}",
+        f"【近程对话历史】\n{recent_text}",
+    ]
     if ending and getattr(directive, "ending_type", ""):
         user.append(f"【结局类型】\n{ending_label(directive.ending_type)}")
     if action:
@@ -162,6 +172,31 @@ def build_narrator_messages(
         {"role": "system", "content": system},
         {"role": "user", "content": "\n\n".join(user)},
     ]
+
+
+async def narrate_with_profile(
+    narrator: Any,
+    directive,
+    *,
+    table_profile: str = "",
+    **kwargs: Any,
+) -> str:
+    """兼容调用 narrator.narrate：仅当对象签名接受 table_profile 时才透传。
+
+    老测试桩与第三方假 Narrator 可能只收旧关键字参数，签名探测避免破坏既有桩。
+    """
+    narrate = narrator.narrate
+    accepts_profile = False
+    try:
+        sig = inspect.signature(narrate)
+        accepts_profile = "table_profile" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_profile = False  # 状态：无法反射签名时按旧契约调用，防止兼容性倒退
+    if accepts_profile:
+        kwargs["table_profile"] = table_profile
+    return await narrate(directive, **kwargs)
 
 
 # ====================================================================
@@ -212,6 +247,7 @@ class Narrator:
         ending: Optional[bool] = None,
         world_id: str = "",
         combat: bool = False,
+        table_profile: str = "",
     ) -> str:
         """把一份《叙事决策大纲》翻译成玩家叙事文本。
 
@@ -220,6 +256,7 @@ class Narrator:
         为 True 时走 NARRATOR_ENDING_SYSTEM 终局演播（闭幕感 + 后日谈，不交还主动权）；
         combat=True 时走战斗专用演播契约（去场景报幕、短句高密度）；
         world_id 为可选项，提供时 LLM trace 按世界隔离写入；
+        table_profile 非空时注入【玩家风格侧写】（Narrator 保持无状态，不读 storage）；
         LLM 失败或产出空文本抛 NarratorError。
         """
         if ending is None:
@@ -231,6 +268,7 @@ class Narrator:
             recent_text=recent_text,
             ending=ending,
             combat=combat,
+            table_profile=table_profile,
         )
         # 状态：发布 LLM 请求事件到 TraceBus（含完整 messages），供 WebUI 展示演播提示词
         await get_trace_bus().publish(make_llm_request_event(

@@ -140,6 +140,70 @@ def test_build_narrator_messages_structure():
     assert "【检定结果权威区】" in user
     assert "【近程对话历史】" in user
     assert "【本轮玩家行动】" in user
+    assert "【玩家风格侧写】" not in user
+
+
+def test_build_narrator_messages_injects_table_profile():
+    """非空玩家风格侧写注入 user，位置在大纲之后、检定权威区之前。"""
+    messages = build_narrator_messages(
+        _make_directive(checks=[_CHECK]),
+        action="行动",
+        table_profile="偏好慢节奏沉浸，重视细节留白。",
+    )
+    user = messages[1]["content"]
+    assert "【玩家风格侧写】\n偏好慢节奏沉浸，重视细节留白。" in user
+    assert (
+        user.index("【叙事决策大纲】")
+        < user.index("【玩家风格侧写】")
+        < user.index("【检定结果权威区】")
+    )
+    # 空白侧写视同未提供，不产生空章节
+    blank = build_narrator_messages(_make_directive(), table_profile="   ")
+    assert "【玩家风格侧写】" not in blank[1]["content"]
+
+
+async def test_run_narrated_turn_passes_table_profile_to_narrator(
+    storage, world_id, fake_llm,
+):
+    """管线从世界状态读取 table_profile 并透传给无状态 Narrator。"""
+    _seed_pc(storage, world_id)
+    storage.update_world(world_id, table_profile="偏好快切直入与盘外招。")
+    fake_llm.set_response("smart", _step_stats_then_directive())
+    fake_llm.set_response("standard", "叙事。")
+    director = Director(storage, llm=fake_llm.call, tier="smart")
+    narrator = Narrator(llm=fake_llm.call)
+    await run_narrated_turn(
+        storage, world_id, "调查员踹门而入",
+        director=director, narrator=narrator,
+    )
+    std_call = [c for c in fake_llm.calls if c["tier"] == "standard"][-1]
+    joined = "\n".join(
+        m["content"] for m in std_call["messages"] if m.get("content")
+    )
+    assert "【玩家风格侧写】\n偏好快切直入与盘外招。" in joined
+
+
+class _LegacyNarrator:
+    """只接受旧关键字参数的假 Narrator，验证透传兼容包装不破坏老桩。"""
+
+    async def narrate(
+        self, directive, *, recent=None, action=None,
+        world_id="", ending=None, combat=False,
+    ):
+        return "旧桩叙事"
+
+
+async def test_run_narrated_turn_compat_legacy_narrator(storage, world_id, fake_llm):
+    """老测试桩 narrate 不接受 table_profile 时仍可正常演播。"""
+    _seed_pc(storage, world_id)
+    storage.update_world(world_id, table_profile="任意侧写")
+    fake_llm.set_response("smart", _step_stats_then_directive())
+    director = Director(storage, llm=fake_llm.call, tier="smart")
+    turn = await run_narrated_turn(
+        storage, world_id, "调查员环顾四周",
+        director=director, narrator=_LegacyNarrator(),
+    )
+    assert turn.narration == "旧桩叙事"
 
 
 # ====================================================================

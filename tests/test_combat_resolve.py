@@ -7,6 +7,7 @@
 
 import pytest
 
+from src.storage.diff import empty_diff
 from src.tools.combat_resolve import (
     build_combat_resolve_schema,
     combat_resolve,
@@ -237,6 +238,77 @@ def test_build_combat_resolve_schema_shape():
     schema = build_combat_resolve_schema()
     assert "action" in schema["properties"]
     assert "attacker_id" in schema["required"]
+    assert schema["properties"]["dry_run"]["type"] == "boolean"
+    assert schema["properties"]["override_hp_loss"]["type"] == "integer"
+
+
+def test_parse_combat_resolve_dry_run_and_override_validation():
+    base = {"world_id": "w", "action": "strike",
+            "attacker_id": "a", "target_id": "b"}
+    assert parse_combat_resolve(base).dry_run is False
+    assert parse_combat_resolve({**base, "dry_run": "true"}).dry_run is True
+    assert parse_combat_resolve({**base, "dry_run": "false"}).dry_run is False
+    assert parse_combat_resolve({**base, "override_hp_loss": 0}).override_hp_loss == 0
+    for bad in (-1, True, False, 1.5, "2"):
+        with pytest.raises(ValueError):
+            parse_combat_resolve({**base, "override_hp_loss": bad})
+
+
+def test_strike_dry_run_keeps_empty_diff_and_marks_summary(storage, world_id):
+    _make(storage, world_id, "atk", etype="PC")
+    _make(storage, world_id, "tgt")
+    r = combat_resolve(storage, {
+        "world_id": world_id, "action": "strike",
+        "attacker_id": "atk", "target_id": "tgt",
+        "attack_skill": "斗殴", "damage_expression": "1D6",
+        "dry_run": True,
+    }, rng=SeqRng([5, 2, 4]))
+    assert r["ok"] is True and r["dry_run"] is True
+    assert r["check"]["success_level"] == "REGULAR"
+    assert r["outcome"]["attacker_hits"] is True
+    assert r["damage"]["total"] == 4
+    assert r["physical"]["hp_new"] == 8
+    assert r["state_diff"] == {}
+    assert "[试算未落账]" in r["summary_for_agent"]
+
+
+def test_strike_dry_run_major_wound_keeps_con_check_out_of_extra_checks(
+    storage, world_id,
+):
+    _make(storage, world_id, "atk", etype="PC")
+    _make(storage, world_id, "tgt", hp=20, hp_max=20)
+    # 攻击 10 EXTREME 贯穿：满额 6 + 掷骰 4 = 10 达到 hp_max / 2，理论构成重伤并触发 CON 检定
+    r = combat_resolve(storage, {
+        "world_id": world_id, "action": "strike",
+        "attacker_id": "atk", "target_id": "tgt",
+        "attack_skill": "斗殴", "damage_expression": "1D6",
+        "dry_run": True,
+    }, rng=SeqRng([1, 0, 4, 6, 6]))
+    assert r["ok"] is True and r["dry_run"] is True
+    assert r["state_diff"] == {}
+    assert r["physical"]["major_wound"] is True
+    assert r["physical"]["con_check"] is not None
+    assert r["extra_checks"] == []
+
+
+def test_strike_override_hp_loss_applied_to_cascade(storage, world_id):
+    _make(storage, world_id, "atk", etype="PC")
+    _make(storage, world_id, "tgt")
+    # 原始伤害 4 被 override 2 覆盖；护甲不再参与实际扣血
+    r = combat_resolve(storage, {
+        "world_id": world_id, "action": "strike",
+        "attacker_id": "atk", "target_id": "tgt",
+        "attack_skill": "斗殴", "damage_expression": "1D6",
+        "target_armor": 4, "override_hp_loss": 2,
+    }, rng=SeqRng([5, 2, 4]))
+    assert r["damage"]["total"] == 4
+    assert r["damage"]["raw_total"] == 4
+    assert r["damage"]["applied_override"] == 2
+    assert r["physical"]["armor_abs"] == 0
+    assert r["physical"]["net_damage"] == 2
+    assert r["physical"]["hp_new"] == 10
+    assert r["state_diff"]["numeric_changes"] == {"tgt.hp": -2}
+    assert "造成 2 点伤害" in r["summary_for_agent"]
 
 
 def test_strike_missing_entity_raises(storage, world_id):

@@ -23,7 +23,7 @@ from src.core.prompts import get_prompt
 from src.rules import Combatant, dexterity_order
 from src.agent.directive import NarrativeDirective
 from src.agent.loop import ToolRunner, run_tool_loop
-from src.agent.narrator import Narrator
+from src.agent.narrator import Narrator, narrate_with_profile
 from src.tools.commit import apply_turn_change
 from src.webui.trace_engine import (
     get_trace_bus,
@@ -378,6 +378,10 @@ def build_combat_messages(
         lines.append("【围攻态势】" + "；".join(
             f"{eid} 面对 {n} 名敌人" for eid, n in outnumbered.items()
         ))
+    # 状态：玩家风格侧写由存储读取，非空时注入战斗裁决上下文调节节奏与裁量
+    table_profile = str((storage.get_world(world_id) or {}).get("table_profile") or "").strip()
+    if table_profile:
+        lines.append(f"【玩家风格侧写】\n{table_profile}")
     pending = cc.get("pending_reaction") or {}
     if pending:
         # 状态：恢复结算轮——挂起时未投攻击检定，双方检定在本轮一起掷出
@@ -509,7 +513,8 @@ def build_combat_runner(
             runner.collected_checks.append(result["check"])
         for extra in result.get("extra_checks") or []:
             runner.collected_checks.append(extra)
-        # 状态：消费行动者白名单——主攻击用掉当前行动者，反击命中则放行被反击方换向再结算
+        # 状态：消费行动者白名单——主攻击用掉当前行动者（含 dry_run 试算，防重复刷骰），
+        # 反击命中则放行被反击方换向再结算
         outcome = result.get("outcome") or {}
         runner.actor_pool.discard(merged.get("attacker_id"))
         if outcome.get("counter_hits") and merged.get("target_id"):
@@ -527,6 +532,7 @@ def build_combat_runner(
             "is_success": result.get("is_success"),
             "suspend": result.get("suspend"),
             "extra_checks": result.get("extra_checks") or [],
+            "dry_run": bool(result.get("dry_run", False)),
             "state_diff": result["state_diff"],
         }
 
@@ -618,6 +624,12 @@ def _combat_resolve_schema() -> Dict[str, Any]:
             "attacker_build": {"type": "integer", "description": p("combat.params.combat_resolve.attacker_build")},
             "target_build": {"type": "integer", "description": p("combat.params.combat_resolve.target_build")},
             "maneuver_kind": {"type": "string", "description": p("combat.params.combat_resolve.maneuver_kind")},
+            "dry_run": {"type": "boolean", "description": p("combat.params.combat_resolve.dry_run")},
+            "override_hp_loss": {
+                "type": "integer",
+                "minimum": 0,
+                "description": p("combat.params.combat_resolve.override_hp_loss"),
+            },
         },
         "required": ["action", "attacker_id", "target_id"],
     }
@@ -1032,8 +1044,10 @@ async def _narrate(
         t for t in storage.get_recent_turns(world_id, limit=recent_limit)
         if t["turn_num"] != directive.turn_num
     ]
-    narration = await narrator.narrate(
-        directive, recent=recent, action=action, world_id=world_id, combat=True,
+    table_profile = str((storage.get_world(world_id) or {}).get("table_profile") or "")
+    narration = await narrate_with_profile(
+        narrator, directive, recent=recent, action=action, world_id=world_id,
+        combat=True, table_profile=table_profile,
     )
     text = f"{banner}\n\n{narration}" if banner else narration
     storage.update_turn_context_data(world_id, directive.turn_num, assistant=text)

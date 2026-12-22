@@ -12,6 +12,7 @@ import pytest
 from src.agent.combat import (
     advance_battlefield,
     build_combat_messages,
+    build_combat_runner,
     current_actor,
     end_combat,
     read_combat,
@@ -270,3 +271,51 @@ async def test_pipeline_normal_path_unaffected(storage, world_id, fake_llm):
     assert result.narration
     # 非战斗世界 combat_runtime 保持空软状态
     assert not storage.get_combat_runtime(world_id).get("in_combat")
+
+
+# ============================================
+# 非终幕致死缓冲：dry_run 试算与人设白名单消费
+# ============================================
+
+async def test_combat_runner_dry_run_consumes_actor_and_blocks_repeat(storage, world_id):
+    """dry_run 试算照常掷骰但零 diff，且消耗行动者名额防止重复刷攻击骰。"""
+    _seed(world_id, storage)
+    runner = build_combat_runner(
+        storage, current="player_01", rng=SeqRng([5, 2, 4])
+    )
+    payload = {
+        "action": "strike", "attacker_id": "player_01", "target_id": "npc_01",
+        "attack_skill": "斗殴", "defense": "none", "damage_expression": "1D6",
+        "dry_run": True,
+    }
+    out = await runner.execute(
+        "combat_resolve", dict(payload), world_id=world_id, turn_num=1
+    )
+    assert out["ok"] is True and out["dry_run"] is True
+    assert "[试算未落账]" in out["summary"]
+    assert out["physical"]["hp_new"] == 8
+    assert "player_01" not in runner.actor_pool
+    assert runner.collected_checks
+    assert runner.collected_diffs == []
+    assert storage.get_entity(world_id, "npc_01")["hp"] == 12
+    second = await runner.execute(
+        "combat_resolve", dict(payload, dry_run=False),
+        world_id=world_id, turn_num=1,
+    )
+    assert second["ok"] is False
+    assert "不得在本轮出手" in second["error"]
+
+
+def test_combat_prompt_exposes_lethal_buffer_contract():
+    """提示词热读取契约：软裁量与 dry_run/override_hp_loss 说明齐备。"""
+    from src.core.prompts import get_prompt
+
+    assert "叙事与体验 > 死板规则" in get_prompt("director.system")
+    assert "不再强制一律停在门前" in get_prompt("tools.switch_scene")
+    combat_system = get_prompt("combat.system")
+    assert "dry_run=true" in combat_system
+    assert "override_hp_loss" in combat_system
+    assert "试算" in get_prompt("combat.params.combat_resolve.dry_run")
+    assert "净伤害" in get_prompt(
+        "combat.params.combat_resolve.override_hp_loss"
+    )

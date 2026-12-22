@@ -7,12 +7,15 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from src.agent.assembler import (
     ContextBundle,
     DEFAULT_SYSTEM,
     assemble,
+    estimate_tokens,
     render_background,
 )
 from src.core.exceptions import WorldNotFoundError
@@ -234,3 +237,101 @@ def test_director_system_has_scene_discipline(storage, world_id):
     for token in ("switch_scene", "reveal_clue", "query_archivist", "arrival_snapshot"):
         assert token in text
     assert "search_module" not in text
+
+
+# ====================================================================
+# 四层稳定前缀、Token 预算与风格侧写注入
+# ====================================================================
+
+
+def test_estimate_tokens_deterministic():
+    """Token 估算纯确定性：统一表意文字逐字计一，其余非空白字符四字符向上取整。"""
+    assert estimate_tokens("") == 0
+    assert estimate_tokens("   \n\t") == 0
+    assert estimate_tokens("abcd") == 1
+    assert estimate_tokens("abcde") == 2
+    assert estimate_tokens("你好") == 2
+    assert estimate_tokens("你好abcd") == 3
+    assert estimate_tokens("你好 abcd") == 3
+
+
+def _write_blueprint(module_name: str, text: str) -> None:
+    """直接写入临时模组目录的归档大纲，避免单测触发任何 LLM 调用。"""
+    from src.module import loader as module_loader
+
+    path = module_loader.ensure_modules_dir() / ".blueprints" / f"{module_name}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "module_name": module_name,
+                "macro_blueprint": text,
+                "source_mtime": 0.0,
+                "generated_at": "2026-01-01T00:00:00+00:00",
+                "char_count": len(text),
+                "regenerated": True,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_assemble_four_layer_order_and_budget(storage, world_id, _tmp_modules):
+    """四层顺序固定：大纲先于前情提要与侧写，侧写先于调查员状态，本轮行动收尾。"""
+    _write_blueprint("test_module.docx", "### 核心真相与人物底牌\n幕后真相仅此一处。")
+    storage.update_world(
+        world_id,
+        player_ids=["pc_01"],
+        global_recap="调查员抵达阿卡姆。",
+        table_profile="偏好慢节奏沉浸，重视细节留白。",
+    )
+    _seed(storage, world_id, turns=1)
+    _seed_scene(storage, world_id)
+    bundle = assemble(storage, world_id, action="搜查酒窖")
+    prompt = bundle.prompt
+    order = [
+        "【全局故事大纲】",
+        "【前情提要】",
+        "【玩家风格侧写】",
+        "【全局标志】",
+        "【调查员状态】",
+        "【场景手记：玛丽家】",
+        "第 1 轮 玩家：行动1",
+        "【本轮行动】",
+    ]
+    positions = [prompt.index(marker) for marker in order]
+    assert positions == sorted(positions)
+    assert prompt.rstrip().endswith("搜查酒窖")
+    assert "幕后真相仅此一处" in prompt
+    assert "偏好慢节奏沉浸" in prompt
+    assert bundle.has_blueprint is True
+    assert bundle.has_table_profile is True
+    budget = bundle.token_budget
+    assert set(budget) == {
+        "l1_static", "l2_blueprint", "l3_memory", "l4_tail", "total",
+    }
+    assert all(isinstance(v, int) for v in budget.values())
+    assert budget["l1_static"] == estimate_tokens(bundle.system)
+    assert budget["l2_blueprint"] > 0
+    assert budget["l3_memory"] > 0
+    assert budget["l4_tail"] > 0
+    assert budget["total"] == (
+        budget["l1_static"]
+        + budget["l2_blueprint"]
+        + budget["l3_memory"]
+        + budget["l4_tail"]
+    )
+
+
+def test_assemble_placeholder_layers_without_blueprint_or_profile(storage, world_id):
+    """老模组无归档大纲、世界无侧写：优雅占位且标记未命中，不抛错。"""
+    bundle = assemble(storage, world_id)
+    assert "（当前模组未生成全局故事大纲）" in bundle.prompt
+    assert "（暂无玩家风格侧写，按自然均衡节奏引导）" in bundle.prompt
+    assert bundle.has_blueprint is False
+    assert bundle.has_table_profile is False
+    assert bundle.token_budget["total"] == sum(
+        bundle.token_budget[k]
+        for k in ("l1_static", "l2_blueprint", "l3_memory", "l4_tail")
+    )

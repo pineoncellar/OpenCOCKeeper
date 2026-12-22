@@ -12,6 +12,7 @@ import pytest
 from src.agent import Director, NarrativeDirective
 from src.core.exceptions import AgentLoopError
 from src.storage.diff import empty_diff
+from src.webui.trace_store import get_trace_store
 
 
 def _seed_pc(storage, world_id, hp=10, san=58):
@@ -121,3 +122,49 @@ async def test_run_turn_llm_failure_raises(storage, world_id, fake_llm):
     director = Director(storage, llm=fake_llm.call)
     with pytest.raises(AgentLoopError):
         await director.run_turn(world_id, "行动")
+
+
+async def test_run_turn_publishes_context_budget(storage, world_id, fake_llm):
+    """装配完成向 TraceStore 发布 context_budget 事件，供 WebUI 观测 Token 预算。"""
+    _seed_pc(storage, world_id)
+    fake_llm.set_response("smart", lambda messages: "回应")
+    director = Director(storage, llm=fake_llm.call)
+    await director.run_turn(world_id, "观察四周")
+    events = get_trace_store().load_turn(world_id, 1)
+    budgets = [e for e in events if e.event_type == "context_budget"]
+    assert budgets, "Director 应发布 context_budget trace 事件"
+    assert budgets[0].data["token_budget"]
+
+
+async def test_run_turn_default_llm_reaches_query_archivist(
+    storage, world_id, fake_llm
+):
+    """不传 llm 时动态解析默认 call_llm，query_archivist 正常返回而非未配置。"""
+    _seed_pc(storage, world_id)
+
+    def step(messages):
+        joined = "\n".join(str(m.get("content") or "") for m in messages)
+        if "【模组原文】" in joined:
+            # 状态：档案官单步速查请求，返回事实切片
+            return "速查事实：测试模组正文内容。"
+        if any(m["role"] == "tool" for m in messages):
+            return {"text": None, "tool_calls": [
+                {"id": "c2", "name": "present_directive",
+                 "arguments": {"narrative_directive": "### 规则裁决\n- 速查完成"}}]}
+        return {"text": None, "tool_calls": [
+            {"id": "c1", "name": "query_archivist",
+             "arguments": {"query": "测试模组"}}]}
+
+    fake_llm.set_response("smart", step)
+    director = Director(storage)
+    directive = await director.run_turn(world_id, "查阅模组背景")
+    assert directive.converged is True
+    tool_payloads = [
+        str(m.get("content") or "")
+        for call in fake_llm.calls
+        for m in call["messages"]
+        if m.get("role") == "tool"
+    ]
+    assert tool_payloads, "query_archivist 应产生工具回填"
+    assert "未配置 LLM" not in "\n".join(tool_payloads)
+    assert any("速查事实" in text for text in tool_payloads)

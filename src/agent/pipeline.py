@@ -23,7 +23,7 @@ from src.agent.directive import (
     NarrativeDirective,
 )
 from src.agent.director import Director
-from src.agent.narrator import Narrator
+from src.agent.narrator import Narrator, narrate_with_profile
 from src.core.config import get_settings
 from src.core.exceptions import EndingError
 from src.core.log import get_logger
@@ -146,9 +146,14 @@ async def run_ending_wrapup(
     """
     if narrator is None:
         narrator = Narrator(llm=llm)
+    # 状态：侧写由管线从存储读取后透传，Narrator 保持无状态不持 storage
+    table_profile = str((storage.get_world(world_id) or {}).get("table_profile") or "")
     # 终局演播为纯计算前置，失败零残留（终局轮已含手记，可干净重试）
     try:
-        narration = await narrator.narrate(directive, ending=True, world_id=world_id)
+        narration = await narrate_with_profile(
+            narrator, directive, ending=True, world_id=world_id,
+            table_profile=table_profile,
+        )
     except Exception as e:  # noqa: BLE001  演播失败统一转 EndingError
         raise EndingError(f"终局演播失败: {type(e).__name__}: {e}") from e
     # 终局叙事覆盖 assistant 落库，终局字段权威副本入 context_data
@@ -300,7 +305,11 @@ async def run_narrated_turn(
         for t in storage.get_recent_turns(world_id, limit=recent_limit)
         if t["turn_num"] != directive.turn_num
     ]
-    narration = await narrator.narrate(directive, recent=recent, action=action, world_id=world_id)
+    table_profile = str((storage.get_world(world_id) or {}).get("table_profile") or "")
+    narration = await narrate_with_profile(
+        narrator, directive, recent=recent, action=action, world_id=world_id,
+        table_profile=table_profile,
+    )
     # 状态：开战公告为程序横幅——直接拼接在叙事之前，绝不注入 Narrator 上下文
     combat_intro = (getattr(directive, "combat_intro", "") or "").strip()
     if combat_intro:

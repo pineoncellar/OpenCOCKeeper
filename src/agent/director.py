@@ -27,7 +27,11 @@ from src.agent.directive import (
 from src.agent.schemas import build_main_agent_schemas
 from src.core.exceptions import AgentLoopError
 from src.tools.commit import apply_turn_change
-from src.webui.trace_engine import get_trace_bus, make_directive_event
+from src.webui.trace_engine import (
+    get_trace_bus,
+    make_context_budget_event,
+    make_directive_event,
+)
 
 logger = get_logger(__name__)
 
@@ -73,6 +77,14 @@ class Director:
         )
         self._rng = rng
 
+    def _resolve_llm(self):
+        """运行时解析 LLM 入口：显式注入优先，缺省动态取 src.llm.call_llm 保留 monkeypatch。"""
+        if self._llm is not None:
+            return self._llm
+        from src import llm as llm_module
+
+        return getattr(llm_module, "call_llm", None)
+
     async def run_turn(
         self,
         world_id: str,
@@ -93,9 +105,20 @@ class Director:
             "回合开始 world=%s turn=%s action=%s", world_id, turn, _brief(action)
         )
         bundle = assemble(self._storage, world_id, action=action)
+        # 状态：装配完成即发布四层 Token 预算事件，供 WebUI 观测上下文膨胀来源
+        await get_trace_bus().publish(make_context_budget_event(
+            bundle.token_budget,
+            scene_key=bundle.scene_key,
+            has_blueprint=bundle.has_blueprint,
+            has_table_profile=bundle.has_table_profile,
+            world_id=world_id,
+            turn_num=turn,
+        ))
+        llm_fn = self._resolve_llm()
+        # 状态：解析后的 llm 同时注入 runner 与工具闭环，场景工具与主循环共用同一入口
         runner = build_default_runner(
             self._storage, memory=self._memory, rng=self._rng,
-            llm=self._llm, tier=self._tier,
+            llm=llm_fn, tier=self._tier,
         )
         # 状态：注册收尾工具兜底 handler（stop 收敛失效时的无害落点）
         runner.register(PRESENT_DIRECTIVE_NAME, _accept_directive)
@@ -103,7 +126,7 @@ class Director:
         runner.reset_checks()
         runner.reset_battlefield()
         result = await run_tool_loop(
-            self._llm,
+            llm_fn,
             self._tier,
             bundle.messages,
             build_main_agent_schemas(),

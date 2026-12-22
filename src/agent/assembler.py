@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """
 @File     :   assembler.py
-@Desc     :   Context Assembler——主 Agent 确定性上下文装配器：元认知指令 + 物理基础快照 + 近程对话
-@Note     :   红线：零逻辑推演、零 RAG 预检索、纯 SQLite 确定性数据；场景/NPC/线索一律由主 Agent
-             经 Function Calling 自主检索，装配器绝不预判；
+@Desc     :   Context Assembler——主 Agent 确定性上下文装配器：按静态到动态四层排布
+             元认知指令、全局故事大纲、演进记忆与每轮热态尾部
+@Note     :   红线：零逻辑推演、零 RAG 预检索、零 LLM/网络、纯 SQLite 确定性数据；
+             场景/NPC/线索一律由主 Agent 经 Function Calling 自主检索，装配器绝不预判；
              context_data 契约约定 user / assistant 两键；不维护 location 等场景元数据，
              场景与环境完全由 LLM 在叙事文本与检索中自然感知；
              为保证近程对话完整，主 Agent 每轮统一经 apply_turn_change 落库（空 diff 也写轮）
@@ -11,9 +12,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
 
+from src.agent.module_importer import get_module_blueprint_text
 from src.core.config import get_settings
 from src.core.exceptions import WorldNotFoundError
 from src.core.prompts import get_prompt
@@ -27,19 +29,25 @@ from src.core.prompts import get_prompt
 # 运行时 assemble() 每次动态 get_prompt，保证 WebUI 热重载后立即生效
 DEFAULT_SYSTEM = get_prompt("director.system")
 
+# 占位文本：无大纲/无侧写/无历史时仍给稳定章节，避免模型误判段落缺失
+_BLUEPRINT_PLACEHOLDER = "（当前模组未生成全局故事大纲）"
+_PROFILE_PLACEHOLDER = "（暂无玩家风格侧写，按自然均衡节奏引导）"
+_RECAP_PLACEHOLDER = "（暂无前情提要）"
+_RECENT_PLACEHOLDER = "（暂无历史对话）"
+
 
 # ====================================================================
-# 组装产物
+# 组装产物与 Token 估算
 # ====================================================================
 
 
 @dataclass
 class ContextBundle:
-    """一次装配的产出：四段式结构，prompt 为可直接下发主 Agent 的完整 user 消息。"""
+    """一次装配的产出：四层结构，prompt 为可直接下发主 Agent 的完整 user 消息。"""
 
-    system: str                         # 元认知 system 指令
-    snapshot: str                       # Base Snapshot 文本（纯确定性数据）
-    recent: str                         # 近程对话文本
+    system: str                         # 元认知 system 指令（L1）
+    snapshot: str                       # 静态到热态的快照文本（L2 + L3 + L4 静态段）
+    recent: str                         # 近程对话文本（L4 动态段）
     prompt: str                         # 完整 user 消息（snapshot + recent + 本轮行动）
     action: Optional[str] = None        # 本轮玩家行动（原样保留）
     pc_count: int = 0                   # 实际渲染的调查员数
@@ -47,6 +55,9 @@ class ContextBundle:
     scene_key: str = ""                 # 当前活跃场景标识（空 = 无活跃场景）
     scene_name: str = ""                # 场景名（渲染用）
     has_scene_note: bool = False        # 是否注入真实手记（占位时为 False）
+    has_blueprint: bool = False         # 是否读到非空全局故事大纲
+    has_table_profile: bool = False     # 是否读到非空玩家风格侧写
+    token_budget: Dict[str, int] = field(default_factory=dict)  # 四层 Token 估算与总计
 
     @property
     def messages(self) -> List[Dict[str, str]]:
@@ -55,6 +66,37 @@ class ContextBundle:
             {"role": "system", "content": self.system},
             {"role": "user", "content": self.prompt},
         ]
+
+
+def _is_cjk_ideograph(codepoint: int) -> bool:
+    """判断码位是否属于中日韩统一表意文字（含扩展区与兼容表意文字）。"""
+    return (
+        0x3400 <= codepoint <= 0x4DBF
+        or 0x4E00 <= codepoint <= 0x9FFF
+        or 0xF900 <= codepoint <= 0xFAFF
+        or 0x20000 <= codepoint <= 0x2EBEF
+        or 0x30000 <= codepoint <= 0x323AF
+    )
+
+
+def estimate_tokens(text: str) -> int:
+    """纯确定性 Token 估算：先计统一表意文字逐字一个，再把其余非空白字符按四字符折算。
+
+    不依赖任何 tokenizer 或网络，结果只用于分层预算观测与相对比较。
+    空串或纯空白返回 0。
+    """
+    if not text:
+        return 0
+    cjk_count = 0
+    other_count = 0
+    for ch in text:
+        if ch.isspace():
+            continue
+        if _is_cjk_ideograph(ord(ch)):
+            cjk_count += 1
+        else:
+            other_count += 1
+    return cjk_count + (other_count + 3) // 4
 
 
 # ====================================================================
@@ -201,25 +243,72 @@ def _render_scene(
     return block, active_scene_key, name, True
 
 
-def _render_snapshot(world: Dict[str, Any], pcs: List[dict], scene_block: str = "") -> str:
-    """Base Snapshot 文本：前情提要 + 全局标志 + 调查员状态 + 当前场景手记。"""
-    recap = (world.get("global_recap") or "").strip() or "（暂无前情提要）"
-    section = ["【前情提要】", recap, "", "【全局标志】"]
-    section.append(
-        _render_flags(world.get("game_phase") or "", world.get("global_flags") or {})
+# ====================================================================
+# 四层分段渲染
+# ====================================================================
+
+
+def _render_blueprint_layer(world: Dict[str, Any]) -> Tuple[str, bool]:
+    """L2 单世界静态层：纯本地读取已归档的全局故事大纲，缺失时渲染占位文本。
+
+    老模组尚未生成大纲时不得报错或触发隐式 LLM 调用，只给占位供主 Agent 感知。
+    """
+    module_name = str(world.get("module_name") or "")
+    blueprint = get_module_blueprint_text(module_name)
+    if blueprint:
+        return f"【全局故事大纲】\n{blueprint}", True
+    return f"【全局故事大纲】\n{_BLUEPRINT_PLACEHOLDER}", False
+
+
+def _render_memory_layer(world: Dict[str, Any]) -> Tuple[str, bool]:
+    """L3 低频演进记忆层：前情提要在先，玩家风格侧写紧随其后。"""
+    recap = (world.get("global_recap") or "").strip() or _RECAP_PLACEHOLDER
+    profile = str(world.get("table_profile") or "").strip()
+    has_profile = bool(profile)
+    profile_text = profile or _PROFILE_PLACEHOLDER
+    block = "\n\n".join(
+        [
+            f"【前情提要】\n{recap}",
+            f"【玩家风格侧写】\n{profile_text}",
+        ]
+    )
+    return block, has_profile
+
+
+def _render_tail_static_layer(
+    world: Dict[str, Any], pcs: List[dict], scene_block: str
+) -> str:
+    """L4 每轮热态静态段：全局标志、调查员状态、场景手记与线索门禁按序拼接。"""
+    flags_block = "【全局标志】\n" + _render_flags(
+        world.get("game_phase") or "", world.get("global_flags") or {}
     )
     if pcs:
-        section += ["", "【调查员状态】"]
+        pc_lines: List[str] = []
         for pc in pcs:
-            section += _render_pc(pc).split("\n")
+            pc_lines += _render_pc(pc).split("\n")
+        pcs_block = "【调查员状态】\n" + "\n".join(pc_lines)
     else:
-        section += ["", "【调查员状态】", "（暂无绑定调查员）"]
-    # 场景手记位置：物理快照末尾、近程对话之前（对齐设计稿第四节装配顺序）
+        pcs_block = "【调查员状态】\n（暂无绑定调查员）"
+    parts = [flags_block, pcs_block]
     if scene_block:
-        section += ["", scene_block]
-    # 角色背景不随快照注入：静态人物底稿由主 Agent 经 get_pc_background 按需查询，
-    # 避免每轮默认烧 token（背景故事可能为大段散文，且不随回合变化）
-    return "\n".join(section)
+        parts.append(scene_block)
+    return "\n\n".join(parts)
+
+
+def _render_snapshot(
+    world: Dict[str, Any],
+    pcs: List[dict],
+    scene_block: str = "",
+    blueprint_block: Optional[str] = None,
+    memory_block: Optional[str] = None,
+) -> str:
+    """快照文本：先全局故事大纲，再前情提要与玩家风格侧写，最后热态静态段。"""
+    if blueprint_block is None:
+        blueprint_block, _ = _render_blueprint_layer(world)
+    if memory_block is None:
+        memory_block, _ = _render_memory_layer(world)
+    tail = _render_tail_static_layer(world, pcs, scene_block)
+    return "\n\n".join([blueprint_block, memory_block, tail])
 
 
 def _render_recent(turns: List[dict]) -> tuple[str, int]:
@@ -241,7 +330,7 @@ def _render_recent(turns: List[dict]) -> tuple[str, int]:
         if assistant:
             parts.append(f"守秘人：{assistant}")
     text = "\n".join(parts)
-    return text or "（暂无历史对话）", count
+    return text or _RECENT_PLACEHOLDER, count
 
 
 # ====================================================================
@@ -292,9 +381,26 @@ def assemble(
     scene_block, scene_key, scene_name, has_scene_note = _render_scene(
         storage, world_id, world.get("active_scene_key") or ""
     )
-    snapshot = _render_snapshot(world, pcs, scene_block)
+    blueprint_block, has_blueprint = _render_blueprint_layer(world)
+    memory_block, has_table_profile = _render_memory_layer(world)
+    tail_static = _render_tail_static_layer(world, pcs, scene_block)
+    snapshot = "\n\n".join([blueprint_block, memory_block, tail_static])
     recent, recent_count = _render_recent(turns)
+    action_block = f"【本轮行动】\n{action}" if action else ""
     prompt = _build_prompt(snapshot, recent, action)
+    l4_text = "\n\n".join(p for p in (tail_static, recent, action_block) if p)
+    token_budget = {
+        "l1_static": estimate_tokens(meta),
+        "l2_blueprint": estimate_tokens(blueprint_block),
+        "l3_memory": estimate_tokens(memory_block),
+        "l4_tail": estimate_tokens(l4_text),
+    }
+    token_budget["total"] = (
+        token_budget["l1_static"]
+        + token_budget["l2_blueprint"]
+        + token_budget["l3_memory"]
+        + token_budget["l4_tail"]
+    )
     return ContextBundle(
         system=meta,
         snapshot=snapshot,
@@ -306,4 +412,7 @@ def assemble(
         scene_key=scene_key,
         scene_name=scene_name,
         has_scene_note=has_scene_note,
+        has_blueprint=has_blueprint,
+        has_table_profile=has_table_profile,
+        token_budget=token_budget,
     )

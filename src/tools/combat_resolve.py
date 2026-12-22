@@ -60,6 +60,8 @@ class CombatResolveInput:
     attacker_build: Optional[int] = None
     target_build: Optional[int] = None
     maneuver_kind: str = ""
+    dry_run: bool = False
+    override_hp_loss: Optional[int] = None
 
 
 def _require_text(value, name: str) -> str:
@@ -68,6 +70,30 @@ def _require_text(value, name: str) -> str:
     if not text:
         raise ValueError(f"{name} 为必填")
     return text
+
+
+def _normalize_dry_run(value: Any) -> bool:
+    """把 dry_run 归一化为布尔值；兼容布尔值与常见真值字符串，缺省 False。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return bool(value)
+
+
+def _parse_override_hp_loss(value: Any) -> Optional[int]:
+    """校验 override_hp_loss：None 原样返回，非 None 必须为非负整数。"""
+    if value is None:
+        return None
+    # 状态：bool 属于 int 子类需显式排除，负数、浮点与字符串一律拒绝，
+    # 避免模型传入非法代价覆盖值污染物理级联
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("override_hp_loss 必须为非负整数")
+    if value < 0:
+        raise ValueError("override_hp_loss 必须为非负整数")
+    return int(value)
 
 
 def parse_combat_resolve(raw: dict) -> CombatResolveInput:
@@ -102,6 +128,8 @@ def parse_combat_resolve(raw: dict) -> CombatResolveInput:
         attacker_build=raw.get("attacker_build"),
         target_build=raw.get("target_build"),
         maneuver_kind=str(raw.get("maneuver_kind") or "").strip(),
+        dry_run=_normalize_dry_run(raw.get("dry_run", False)),
+        override_hp_loss=_parse_override_hp_loss(raw.get("override_hp_loss")),
     )
 
 
@@ -219,6 +247,8 @@ def _resolve_strike(storage, p: CombatResolveInput, rng) -> dict:
     damage: Dict[str, Any] = {}
     physical: Dict[str, Any] = {}
     parts: List[str] = []
+    is_dry = bool(p.dry_run)
+    dry_prefix = "[试算未落账] " if is_dry else ""
     if not outcome["attacker_hits"]:
         parts.append(f"未命中 {target['name']}")
         # 状态：即使攻击落空，防守方声明过的防御检定仍如实报出——
@@ -229,16 +259,19 @@ def _resolve_strike(storage, p: CombatResolveInput, rng) -> dict:
                 f"{def_block.get('roll_value')}/{def_block.get('threshold')} "
                 f"{def_block.get('success_level_label')}"
             )
-        return {
+        result = {
             "ok": True,
             "check": atk_block,
             "extra_checks": extra_checks,
             "outcome": outcome,
             "damage": None,
             "physical": None,
-            "state_diff": diff,
-            "summary_for_agent": _compose_summary(p, parts),
+            "state_diff": {} if is_dry else diff,
+            "summary_for_agent": dry_prefix + _compose_summary(p, parts),
         }
+        if is_dry:
+            result["dry_run"] = True
+        return result
 
     # 状态：命中路径——伤害（含 DB 与贯穿）+ 护甲 + 重伤级联全在规则内核结算
     expr = _merge_damage_expr(p.damage_expression, p.damage_bonus)
@@ -253,24 +286,42 @@ def _resolve_strike(storage, p: CombatResolveInput, rng) -> dict:
     hp_old = int(target["hp"] or 0)
     hp_max = int(target.get("hp_max") or 0)
     con = _extract_stat(target, "CON")
-    physical = resolve_physical_cascade(
-        hp_old=hp_old,
-        hp_max=hp_max,
-        armor=p.target_armor,
-        damage_total=dmg.total,
-        con=con,
-        rng=rng,
-        already_major_wound=TAG_MAJOR_WOUND in (target["tags"] or []),
-    )
+    # 状态：试算只展示理论级联不落账；显式 override_hp_loss 以玩家选择的净伤害
+    # 走 armor=0 的物理级联，使 HP 扣减与重伤/濒死判定严格自洽
+    applied_override = p.override_hp_loss if (not is_dry) else None
+    if applied_override is not None:
+        damage["raw_total"] = dmg.total
+        damage["applied_override"] = applied_override
+        physical = resolve_physical_cascade(
+            hp_old=hp_old,
+            hp_max=hp_max,
+            armor=0,
+            damage_total=applied_override,
+            con=con,
+            rng=rng,
+            already_major_wound=TAG_MAJOR_WOUND in (target["tags"] or []),
+        )
+    else:
+        physical = resolve_physical_cascade(
+            hp_old=hp_old,
+            hp_max=hp_max,
+            armor=p.target_armor,
+            damage_total=dmg.total,
+            con=con,
+            rng=rng,
+            already_major_wound=TAG_MAJOR_WOUND in (target["tags"] or []),
+        )
     # 状态：物理真相进 diff——HP 扣减记录实际生效量（全被甲挡时净 0 不写），
-    # Tag 只补"新出现"的持久状态，避免重复打标
-    if physical["hp_applied"]:
-        record_numeric_change(diff, f"{p.target_id}.hp", physical["hp_applied"])
-    existing_tags = set(target["tags"] or [])
-    for tag in physical["tags"]:
-        if tag not in existing_tags:
-            record_tag_change(diff, p.target_id, tag, removed=False)
-    # 状态：CON 检定并入权威区（供 Narrator 展示休克/苏醒判定的掷骰细节）
+    # Tag 只补"新出现"的持久状态，避免重复打标；试算模式直接跳过写 diff
+    if not is_dry:
+        if physical["hp_applied"]:
+            record_numeric_change(diff, f"{p.target_id}.hp", physical["hp_applied"])
+        existing_tags = set(target["tags"] or [])
+        for tag in physical["tags"]:
+            if tag not in existing_tags:
+                record_tag_change(diff, p.target_id, tag, removed=False)
+    # 状态：CON 检定并入权威区（供 Narrator 展示休克/苏醒判定的掷骰细节）；
+    # 试算未落账只保留在 physical 预览中，不得混入实际展示给玩家的 extra_checks
     if physical["con_check"]:
         cc = dict(physical["con_check"])
         cc["entity_id"] = p.target_id
@@ -279,28 +330,35 @@ def _resolve_strike(storage, p: CombatResolveInput, rng) -> dict:
             cc.get("success_level"), ""
         )
         physical["con_check"] = _compact_con(cc)
-        extra_checks.append(cc)
+        if not is_dry:
+            extra_checks.append(cc)
 
+    reported_total = (
+        applied_override if applied_override is not None else damage["total"]
+    )
     parts.append(f"命中 {target['name']}")
     if damage["impale"]:
         parts.append(f"贯穿（满额 {damage['max_value']} + 掷骰 {damage['rolled']}）")
-    parts.append(f"造成 {damage['total']} 点伤害")
+    parts.append(f"造成 {reported_total} 点伤害")
     if physical["major_wound"]:
         parts.append("构成重伤")
     if physical["dying"]:
         parts.append(f"目标陷入濒死（HP 归零）")
     if physical["unconscious"]:
         parts.append("目标昏迷倒下")
-    return {
+    result = {
         "ok": True,
         "check": atk_block,
         "extra_checks": extra_checks,
         "outcome": outcome,
         "damage": damage,
         "physical": physical,
-        "state_diff": diff,
-        "summary_for_agent": _compose_summary(p, parts),
+        "state_diff": {} if is_dry else diff,
+        "summary_for_agent": dry_prefix + _compose_summary(p, parts),
     }
+    if is_dry:
+        result["dry_run"] = True
+    return result
 
 
 # ============================================
@@ -467,6 +525,15 @@ def build_combat_resolve_schema() -> Dict[str, Any]:
             "attacker_build": {"type": "integer", "description": "攻击方体格 Build（maneuver 用）"},
             "target_build": {"type": "integer", "description": "目标体格 Build（maneuver 用）"},
             "maneuver_kind": {"type": "string", "description": "战技类型描述（绊摔/擒抱/缴械等）"},
+            "dry_run": {
+                "type": "boolean",
+                "description": "仅 strike 生效；true 时只试算掷骰与理论伤害级联，不写入任何 HP/Tag 变更且仍消耗本轮行动者名额",
+            },
+            "override_hp_loss": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "仅 strike 命中时生效；非负整数，覆盖实际净伤害用于代价转化",
+            },
         },
         "required": ["action", "attacker_id", "target_id"],
     }
