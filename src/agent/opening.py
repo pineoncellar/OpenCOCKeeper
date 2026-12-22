@@ -33,6 +33,15 @@ logger = get_logger(__name__)
 DEFAULT_TIER = "smart"
 
 
+def _resolve_llm(llm: Optional[Any]) -> Any:
+    """运行时解析 LLM 入口：显式注入优先，缺省动态取 src.llm.call_llm 保留 monkeypatch。"""
+    if llm is not None:
+        return llm
+    from src import llm as llm_module
+
+    return getattr(llm_module, "call_llm", None)
+
+
 # ====================================================================
 # 收尾工具：present_opening
 # ====================================================================
@@ -305,23 +314,22 @@ async def run_opening_setup(
 async def _open_scene(storage, world_id: str, setup: OpeningSetupResult, *, llm=None, tier=None) -> None:
     """开场即建档（设计稿第十一节裁决 2）：写 scene_notes 并切活跃场景指针。
 
+    未显式传入 llm 时动态解析 src.llm.call_llm（兼容测试 monkeypatch）。
     失败降级：建档是增强项（装配层对无手记有占位兑底，Director 后续 switch_scene 会补建），
     故任何失败只记 warning 不抛————否则模型给的开场场景名在模组里恰好检索不到时，
     整个世界创建都会被拖垮，而开场契约本身已经产出。
     """
-    if llm is None:
-        logger.warning("开场未配置 LLM，跳过建档（装配将显示暂无场景手记）")
-        return
     if not setup.scene_name:
         logger.warning("开场未产出场景名，跳过建档（装配将显示暂无场景手记）")
         return
+    llm_fn = _resolve_llm(llm)
     from src.agent.scene import orchestrate_scene
 
     world = storage.get_world(world_id) or {}
     try:
         await orchestrate_scene(
             storage,
-            llm,
+            llm_fn,
             tier,
             world_id,
             setup.scene_name,
@@ -382,8 +390,16 @@ async def run_opening_narration(
         narration, world_id=world_id, turn_num=0,
     ))
 
+    # 状态：副作用前读取原前情提要，异常回滚时据此判断是否恢复
+    prev_recap = (storage.get_world(world_id) or {}).get("global_recap") or ""
+    recap_updated = False
     # 副作用后置：三件套——落 Turn 0、seed 前情记忆、标记已固化防二次提炼
+    turn_committed = False
     try:
+        # 状态：开场摘要回填初始前情提要，避免后续回合 Director 丢失开场委托关系
+        if setup.summary and not prev_recap:
+            storage.update_world(world_id, global_recap=setup.summary)
+            recap_updated = True
         storage.commit_turn(
             world_id,
             0,
@@ -394,6 +410,7 @@ async def run_opening_narration(
                 "opening_summary": setup.summary,
             },
         )
+        turn_committed = True
         if memory is not None and setup.seeded_memories:
             await memory.seed_events(world_id, setup.seeded_memories, turn_num=0)
         storage.mark_turns_solidified(world_id, [0])
@@ -402,5 +419,17 @@ async def run_opening_narration(
         # 在落库阶段失败时留下"半开场"残留（OpeningError 承诺零残留、可干净重试）
         await _open_scene(storage, world_id, setup, llm=llm, tier=tier)
     except Exception as e:  # noqa: BLE001  落库/植记忆失败统一转 OpeningError
+        # 状态：若 Turn 0 已写入但后续植记忆或标记失败，撤销 Turn 0 保证可干净重试
+        if turn_committed:
+            try:
+                storage.undo_turn(world_id, 0)
+            except Exception as rollback_err:  # noqa: BLE001  回滚失败不掩盖原始错误
+                logger.warning("开场落库失败后回滚 Turn 0 失败 world=%s: %s", world_id, rollback_err)
+        # 状态：已回填前情提要则恢复原值，与 Turn 0 回滚保持同一零残留语义
+        if recap_updated:
+            try:
+                storage.update_world(world_id, global_recap=prev_recap)
+            except Exception as recap_err:  # noqa: BLE001  回滚失败不掩盖原始错误
+                logger.warning("开场落库失败后回滚前情提要失败 world=%s: %s", world_id, recap_err)
         raise OpeningError(f"开场落库失败: {type(e).__name__}: {e}") from e
     return NarratedOpening(setup=setup, narration=narration)

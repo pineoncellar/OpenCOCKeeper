@@ -176,9 +176,12 @@ class Mem0Memory:
         if not llm_provider:
             raise ConfigError(f"LLM 档位 '{self._llm_tier}' 的提供方未配置")
 
-        # qdrant 本地模式数据目录：data/mem0/qdrant，避开默认 /tmp 在 Windows 的路径问题
+        # 状态：qdrant 本地目录与 mem0 历史库统一落在 data/mem0/，避免落到用户家目录 ~/.mem0/history.db 触发只读或跨项目污染
         data_dir = PROJECT_ROOT / str(settings.get("storage.data_dir", "data"))
-        local_path = str(data_dir / "mem0" / "qdrant")
+        mem0_dir = data_dir / "mem0"
+        mem0_dir.mkdir(parents=True, exist_ok=True)
+        local_path = str(mem0_dir / "qdrant")
+        history_db_path = str(mem0_dir / "history.db")
 
         # embedder 配置：默认不传 embedding_dims。
         # 背景：mem0ai 只要配置了 embedding_dims 就会在 /v1/embeddings 请求里带上
@@ -219,6 +222,7 @@ class Mem0Memory:
                     "path": local_path,
                 },
             },
+            "history_db_path": history_db_path,
         }
 
     # ---- 协议实现：写入 ----

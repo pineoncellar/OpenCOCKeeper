@@ -193,6 +193,20 @@ async def test_opening_narration_commits_turn0_three_part(storage, world_id, fak
     assert storage.get_unsolidified_turns(world_id) == []
 
 
+async def test_opening_narration_initializes_global_recap(storage, world_id, fake_llm):
+    """正常开场且 opening_summary 非空：global_recap 初始化为 setup.summary。"""
+    _seed_pc(storage, world_id)
+    fake_llm.set_response("smart", _opening_step())
+    fake_llm.set_response(
+        "standard",
+        "【阿诺兹堡 - 调查员事务所 - 雨后下午】\n雨后的清晨，委托人叩响了事务所的门……",
+    )
+    opened = await run_opening_narration(storage, world_id, llm=fake_llm.call)
+    world = storage.get_world(world_id)
+    assert world is not None
+    assert world.get("global_recap") == opened.setup.summary
+
+
 async def test_opening_narration_publishes_trace_event(storage, world_id, fake_llm):
     """开场演播发布 narration trace 事件（turn 0），供 WebUI SSE 与 export_dialogue 读取。"""
     _seed_pc(storage, world_id)
@@ -259,6 +273,34 @@ async def test_opening_narration_narrator_failure_no_side_effect(storage, world_
     assert storage.get_unsolidified_turns(world_id) == []
 
 
+async def test_opening_narration_seed_failure_rolls_back_turn0(
+    storage, world_id, fake_llm, monkeypatch
+):
+    """seed_events 抛错：转 OpeningError 并回滚 Turn 0，随后可干净重试。"""
+    _seed_pc(storage, world_id)
+    fake_llm.set_response("smart", _opening_step(scene_name="测试模组"))
+    fake_llm.set_response(
+        "standard",
+        "【测试模组 - 事务所 - 雨后下午】\n雨后的清晨，委托人叩响了事务所的门……",
+    )
+    memory = FakeMemory(storage=storage)
+
+    async def _broken_seed(*args, **kwargs):
+        raise RuntimeError("seed 崩溃")
+
+    monkeypatch.setattr(memory, "seed_events", _broken_seed)
+    with pytest.raises(OpeningError):
+        await run_opening_narration(storage, world_id, memory=memory, llm=fake_llm.call)
+    assert storage.get_turn(world_id, 0) is None
+    assert (storage.get_world(world_id) or {}).get("global_recap") == ""
+
+    retried = await run_opening_narration(
+        storage, world_id, memory=FakeMemory(storage=storage), llm=fake_llm.call,
+    )
+    assert retried.narration
+    assert storage.get_turn(world_id, 0) is not None
+
+
 # ====================================================================
 # 开局建档（设计稿第十一节裁决 2：开场即建档）
 # ====================================================================
@@ -277,6 +319,26 @@ async def test_opening_builds_scene_note(storage, world_id, fake_llm):
     assert notes[0]["arrival_snapshot"]  # 入口快照就位
     assert storage.get_active_scene_key(world_id) == notes[0]["scene_key"]
     assert storage.get_turn(world_id, 0) is not None  # 三件套照常落库
+
+
+async def test_opening_scene_note_without_explicit_llm(storage, world_id, fake_llm, monkeypatch):
+    """不传 llm 时动态解析 src.llm.call_llm：开场建档不跳过，手记落库并切换活跃场景。"""
+    _seed_pc(storage, world_id)
+    monkeypatch.setattr("src.llm.call_llm", fake_llm.call)
+    fake_llm.set_response("smart", _opening_step(scene_name="测试模组"))
+    fake_llm.set_response(
+        "standard",
+        "【测试模组 - 事务所 - 雨后下午】\n雨后的清晨，委托人叩响了事务所的门……",
+    )
+    opened = await run_opening_narration(storage, world_id)
+
+    assert opened.setup.scene_name == "测试模组"
+    notes = storage.list_scene_notes(world_id)
+    assert len(notes) == 1
+    assert notes[0]["scene_name"] == "测试模组"
+    assert notes[0]["base_note"]
+    assert notes[0]["arrival_snapshot"]
+    assert storage.get_active_scene_key(world_id) == notes[0]["scene_key"]
 
 
 async def test_opening_scene_name_falls_back_to_scene_tag(storage, world_id, fake_llm):
