@@ -32,7 +32,7 @@ cp template/providers.ini.template providers.ini
 uv sync --extra retrieval
 
 # 4. 放置模组原文
-#    将 PDF / Markdown 模组文件放入 data/modules/
+#    将 PDF / DOCX 模组文件放入 data/modules/（或在启动后经 WebUI / `/module import` 导入生成全局大纲）
 
 # 5.（可选）离线生成规则库 data/rules/*.md（用于 search_rule 规则检索）
 uv run python scripts/build_rules_from_chm.py
@@ -47,12 +47,28 @@ uv run main.py
 
 ---
 
+## 目录地图
+
+| 目录 | 职责 |
+|---|---|
+| `src/` | 核心运行时（`agent`、`tools`、`rules`、`storage`、`memory`、`module`、`retrieval`、`adapter`、`webui`、`eval`） |
+| `webui/` | 纯前端 HTML / CSS / JS 管理与跑团界面 |
+| `scripts/` | 规则库构建、离线评测（`eval_harness.py`）与演示脚本 |
+| `docs/` | 现行架构设计与子系统参考文档 |
+| `tests/` | 单元与全管线离线回归测试套件 |
+
+## 深入阅读
+
+- [文档索引](./docs/README.md)
+- [架构设计](./docs/architecture.md)
+- [工作流与时序图](./docs/workflow.md)
+
 ## 技术栈
 
 - **语言 / 环境**：Python 3.11+，uv 依赖管理
-- **LLM**：OpenAI 兼容异步客户端（`call_llm` / 流式 / Function Calling），多模型档位可配
-- **存储**：SQLite（单库多世界）+ mem0ai / Qdrant 本地向量库（语义记忆）
-- **检索**：纯 Python BM25+ 全文检索（模组原文 + 规则库，jieba 可选分词）
+- **LLM**：OpenAI 兼容异步客户端
+- **存储**：SQLite + mem0ai / Qdrant 本地向量库
+- **检索**：纯 Python BM25+ 全文检索
 - **规则内核**：纯函数 d100 检定 / 奖惩骰 / 理智与耐久（CoC 7th 规则）
 - **接入与 UI**：aiohttp + WebSocket（适配器层）；纯前端 HTML / CSS / JS WebUI
 

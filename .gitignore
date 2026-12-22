@@ -238,8 +238,11 @@ data/
 *.sqlite3
 *.sqlite3-journal
 
-# 杂七杂八的
-docs/
+# 历史草稿、实施计划与调研归档（不入库，现行架构文档留在 docs/ 根目录）
+docs/history/
 
-# superpowers 实施台账（scratch，勿入库）
+# 运行期分词缓存与本地工具临时产物
+jieba.cache
+.dsh-exec/
 .superpowers/
+pytest-of-*/
