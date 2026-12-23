@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 @File     :   storage.py
-@Desc     :   存储层门面：5 张表的 CRUD（四表 + scene_notes 场景手记）+ 轮次回档 + 历史冷备
+@Desc     :   存储层门面：7 张表的 CRUD（四表 + scene_notes 场景手记 + world_storylets 切片池
+             + storylet_history 快照日志）+ 轮次回档 + 历史冷备
 @Note     :   红线：所有方法强制显式 world_id，绝不接受窗口/会话 id；
              JSON 列统一经 core.json 编解码；undo 依赖 state_diff 取反后原子应用
 """
@@ -36,6 +37,10 @@ _WORLD_TEXT_FIELDS = frozenset({"game_phase", "global_recap", "table_profile"})
 WORLD_STATUS_ACTIVE = "ACTIVE"
 WORLD_STATUS_ARCHIVED = "ARCHIVED"
 WORLD_STATUSES = frozenset({WORLD_STATUS_ACTIVE, WORLD_STATUS_ARCHIVED})
+
+# Storylet 合法状态（与迁移 11 的 CHECK 约束保持一致）与允许的 Patch 操作
+_STORYLET_STATUSES = frozenset({"active", "consumed", "retired"})
+_STORYLET_PATCH_OPS = frozenset({"consume", "retire", "update", "add"})
 
 logger = get_logger(__name__)
 
@@ -72,6 +77,13 @@ def _decode_scene_note(row: sqlite3.Row) -> dict:
     result = dict(row)
     result["clues"] = cjson.loads_or(result.get("clues")) or []
     result["revealed_clues"] = cjson.loads_or(result.get("revealed_clues")) or []
+    return result
+
+
+def _decode_storylet(row: sqlite3.Row) -> dict:
+    """Storylet 行解码：repeatable 整数列还原为 bool。"""
+    result = dict(row)
+    result["repeatable"] = bool(result.get("repeatable"))
     return result
 
 
@@ -380,6 +392,324 @@ class Storage:
     def set_active_scene_key(self, world_id: str, key: str) -> dict:
         """整体覆写活跃场景软状态（对齐 combat_runtime：不进 state_diff、不参与回档取反）。"""
         return self.update_world(world_id, active_scene_key=key or "")
+
+    # ============================================
+    # 动态 Storylets 切片池与精确回档
+    # ============================================
+
+    def list_storylets(
+        self, world_id: str, *, status: Optional[str] = None
+    ) -> List[dict]:
+        """列出某世界切片池（按 updated_at_turn ASC, id ASC），可按状态筛选。"""
+        sql = "SELECT * FROM world_storylets WHERE world_id = ?"
+        params: List[Any] = [world_id]
+        if status is not None:
+            sql += " AND status = ?"
+            params.append(status)
+        sql += " ORDER BY updated_at_turn ASC, id ASC"
+        with self._db.read() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [_decode_storylet(r) for r in rows]
+
+    def get_storylet(self, world_id: str, storylet_id: str) -> Optional[dict]:
+        """读取单个切片；不存在返回 None。"""
+        with self._db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM world_storylets WHERE world_id = ? AND id = ?",
+                (world_id, storylet_id),
+            ).fetchone()
+        return _decode_storylet(row) if row else None
+
+    def seed_storylets(
+        self, world_id: str, items: List[dict], *, turn_num: int = 0
+    ) -> int:
+        """开局克隆模组模板卡到世界池，幂等并返回实际插入条数。
+
+        忽略缺 id 或 when/when_cond 为空的脏项；实际插入的卡同事务写入一条
+        prev_row_json=NULL 的快照，使开场异常 undo_turn(world_id, 0) 能清干净。
+        """
+        self._require_world(world_id)
+        inserted = 0
+        with self._db.transaction() as conn:
+            for item in items or []:
+                if not isinstance(item, dict):
+                    continue
+                storylet_id = str(item.get("id") or "").strip()
+                when_cond = str(item.get("when_cond") or item.get("when") or "").strip()
+                if not storylet_id or not when_cond:
+                    continue  # 状态：脏项跳过，不落无法路由的空壳卡
+                title = str(item.get("title") or "").strip()
+                content = str(item.get("content") or "").strip()
+                repeatable = self._coerce_repeatable(item.get("repeatable"))
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO world_storylets "
+                    "(world_id, id, title, when_cond, content, repeatable, status, "
+                    "source, updated_at_turn) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'active', 'module', ?)",
+                    (
+                        world_id,
+                        storylet_id,
+                        title,
+                        when_cond,
+                        content,
+                        repeatable,
+                        int(turn_num),
+                    ),
+                )
+                if cur.rowcount <= 0:
+                    continue  # 状态：已存在则保持原卡，幂等不重复记快照
+                conn.execute(
+                    "INSERT INTO storylet_history "
+                    "(world_id, turn_num, storylet_id, prev_row_json) VALUES (?, ?, ?, NULL)",
+                    (world_id, int(turn_num), storylet_id),
+                )
+                inserted += 1
+        return inserted
+
+    def apply_storylet_patches(
+        self,
+        world_id: str,
+        turn_num: int,
+        patches: List[dict],
+        *,
+        allowed_ids: Optional[set] = None,
+        max_active: int = 50,
+        max_add: Optional[int] = None,
+        max_content_chars: int = 500,
+        require_turn_exists: bool = False,
+    ) -> dict:
+        """单事务执行受限 Storylet Patch 列表，返回 applied / skipped 明细。
+
+        防失控硬护栏：禁止物理删行；局部结算传入 allowed_ids 时拒绝 add 且
+        只允许操作命中卡；add 受 max_active / max_add / 重名与必填字段拦截；
+        content 截断；require_turn_exists=True 且 turn_num > 0 时在同一写事务先校
+        验该轮仍存在，已被回档撤销则整批放弃并返回 turn_undone。
+        每条实际生效的变更在写 world_storylets 前同事务记 storylet_history 快照。
+        """
+        self._require_world(world_id)
+        applied: List[dict] = []
+        skipped: List[dict] = []
+        with self._db.transaction() as conn:
+            if require_turn_exists and int(turn_num) > 0:
+                turn_row = conn.execute(
+                    "SELECT 1 FROM recent_turns WHERE world_id = ? AND turn_num = ?",
+                    (world_id, int(turn_num)),
+                ).fetchone()
+                if turn_row is None:
+                    # 状态：目标轮次已被回档撤销，整批放弃避免写出孤儿快照
+                    return {
+                        "applied": [],
+                        "skipped": [
+                            {"reason": "turn_undone", "turn_num": int(turn_num)}
+                        ],
+                    }
+            active_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM world_storylets "
+                    "WHERE world_id = ? AND status = 'active'",
+                    (world_id,),
+                ).fetchone()[0]
+            )
+            added_count = 0
+            for patch in patches or []:
+                if not isinstance(patch, dict):
+                    skipped.append({"op": "", "id": "", "reason": "invalid_patch"})
+                    continue
+                op = str(patch.get("op") or "").strip()
+                storylet_id = str(patch.get("id") or "").strip()
+                entry = {"op": op, "id": storylet_id}
+                if op not in _STORYLET_PATCH_OPS:
+                    skipped.append({**entry, "reason": "unknown_op"})
+                    continue
+                if op == "add":
+                    if allowed_ids is not None:
+                        skipped.append({**entry, "reason": "add_forbidden_in_local_settle"})
+                        continue
+                    if max_add is not None and added_count >= max_add:
+                        skipped.append({**entry, "reason": "max_add_reached"})
+                        continue
+                    if active_count >= max_active:
+                        skipped.append({**entry, "reason": "max_active_reached"})
+                        continue
+                    if not storylet_id:
+                        skipped.append({**entry, "reason": "missing_id"})
+                        continue
+                    title = str(patch.get("title") or "").strip()
+                    when_cond = str(
+                        patch.get("when_cond") or patch.get("when") or ""
+                    ).strip()
+                    content = self._clean_storylet_content(
+                        patch.get("content"), max_content_chars
+                    )
+                    if not when_cond:
+                        skipped.append({**entry, "reason": "missing_when"})
+                        continue
+                    if not content:
+                        skipped.append({**entry, "reason": "missing_content"})
+                        continue
+                    exists = conn.execute(
+                        "SELECT 1 FROM world_storylets WHERE world_id = ? AND id = ?",
+                        (world_id, storylet_id),
+                    ).fetchone()
+                    if exists:
+                        skipped.append({**entry, "reason": "duplicate_id"})
+                        continue
+                    repeatable = self._coerce_repeatable(patch.get("repeatable"))
+                    conn.execute(
+                        "INSERT INTO world_storylets "
+                        "(world_id, id, title, when_cond, content, repeatable, "
+                        "status, source, updated_at_turn) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 'active', 'dynamic', ?)",
+                        (
+                            world_id,
+                            storylet_id,
+                            title,
+                            when_cond,
+                            content,
+                            repeatable,
+                            int(turn_num),
+                        ),
+                    )
+                    conn.execute(
+                        "INSERT INTO storylet_history "
+                        "(world_id, turn_num, storylet_id, prev_row_json) "
+                        "VALUES (?, ?, ?, NULL)",
+                        (world_id, int(turn_num), storylet_id),
+                    )
+                    active_count += 1
+                    added_count += 1
+                    applied.append(entry)
+                    continue
+                if allowed_ids is not None and storylet_id not in allowed_ids:
+                    skipped.append({**entry, "reason": "id_not_allowed"})
+                    continue
+                row = conn.execute(
+                    "SELECT * FROM world_storylets WHERE world_id = ? AND id = ?",
+                    (world_id, storylet_id),
+                ).fetchone()
+                if row is None:
+                    skipped.append({**entry, "reason": "not_found"})
+                    continue
+                prev_row = dict(row)
+                if op == "consume":
+                    conn.execute(
+                        "UPDATE world_storylets SET status = 'consumed', updated_at_turn = ? "
+                        "WHERE world_id = ? AND id = ?",
+                        (int(turn_num), world_id, storylet_id),
+                    )
+                    if prev_row.get("status") == "active":
+                        active_count -= 1  # 状态：同批释放名额，后续 add 可复用
+                elif op == "retire":
+                    conn.execute(
+                        "UPDATE world_storylets SET status = 'retired', updated_at_turn = ? "
+                        "WHERE world_id = ? AND id = ?",
+                        (int(turn_num), world_id, storylet_id),
+                    )
+                    if prev_row.get("status") == "active":
+                        active_count -= 1  # 状态：同批释放名额，后续 add 可复用
+                else:
+                    sets = ["updated_at_turn = ?"]
+                    params: List[Any] = [int(turn_num)]
+                    if "title" in patch:
+                        sets.append("title = ?")
+                        params.append(str(patch.get("title") or "").strip())
+                    if "when" in patch or "when_cond" in patch:
+                        sets.append("when_cond = ?")
+                        params.append(
+                            str(patch.get("when_cond") or patch.get("when") or "").strip()
+                        )
+                    if "content" in patch:
+                        sets.append("content = ?")
+                        params.append(
+                            self._clean_storylet_content(
+                                patch.get("content"), max_content_chars
+                            )
+                        )
+                    if "repeatable" in patch:
+                        sets.append("repeatable = ?")
+                        params.append(self._coerce_repeatable(patch.get("repeatable")))
+                    # 状态：update 不允许改 status，状态流转只能走 consume/retire
+                    params.extend([world_id, storylet_id])
+                    conn.execute(
+                        f"UPDATE world_storylets SET {', '.join(sets)} "
+                        "WHERE world_id = ? AND id = ?",
+                        params,
+                    )
+                conn.execute(
+                    "INSERT INTO storylet_history "
+                    "(world_id, turn_num, storylet_id, prev_row_json) VALUES (?, ?, ?, ?)",
+                    (world_id, int(turn_num), storylet_id, cjson.dumps(prev_row)),
+                )
+                applied.append(entry)
+        return {"applied": applied, "skipped": skipped}
+
+    @staticmethod
+    def _clean_storylet_content(value: Any, max_content_chars: int) -> str:
+        """切片正文清理：去首尾空白并按上限截断。"""
+        text = str(value or "").strip()
+        if max_content_chars and max_content_chars > 0:
+            text = text[: int(max_content_chars)].strip()
+        return text
+
+    @staticmethod
+    def _coerce_repeatable(value: Any) -> int:
+        """repeatable 归一化为 0/1：字符串仅真值词记 1，"false"/"0" 等记 0。"""
+        if isinstance(value, str):
+            return 1 if value.strip().lower() in {"1", "true", "yes", "on"} else 0
+        return 1 if value else 0
+
+    def _rollback_storylets(
+        self,
+        conn: sqlite3.Connection,
+        world_id: str,
+        from_turn: int,
+        *,
+        exact_turn: bool = False,
+    ) -> None:
+        """按快照日志逆序回放 Storylet 变更（undo_turn / undo_from 事务内调用）。"""
+        condition = "turn_num = ?" if exact_turn else "turn_num >= ?"
+        rows = conn.execute(
+            f"SELECT * FROM storylet_history WHERE world_id = ? AND {condition} "
+            "ORDER BY id DESC",
+            (world_id, int(from_turn)),
+        ).fetchall()
+        for row in rows:
+            prev = row["prev_row_json"]
+            if prev is None:
+                conn.execute(
+                    "DELETE FROM world_storylets WHERE world_id = ? AND id = ?",
+                    (world_id, row["storylet_id"]),
+                )
+                continue
+            snapshot = cjson.loads_or(prev)
+            if not isinstance(snapshot, dict):
+                # 状态：损坏快照无法还原，告警后跳过该行继续回放其余记录
+                logger.warning(
+                    "storylet_history 快照损坏，已跳过: world=%s id=%s",
+                    world_id,
+                    row["storylet_id"],
+                )
+                continue
+            conn.execute(
+                "INSERT OR REPLACE INTO world_storylets "
+                "(world_id, id, title, when_cond, content, repeatable, status, "
+                "source, updated_at_turn) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    world_id,
+                    str(snapshot.get("id") or row["storylet_id"]),
+                    snapshot.get("title", ""),
+                    snapshot.get("when_cond", ""),
+                    snapshot.get("content", ""),
+                    int(snapshot.get("repeatable", 0) or 0),
+                    snapshot.get("status", "active"),
+                    snapshot.get("source", "module"),
+                    int(snapshot.get("updated_at_turn", 0) or 0),
+                ),
+            )
+        conn.execute(
+            f"DELETE FROM storylet_history WHERE world_id = ? AND {condition}",
+            (world_id, int(from_turn)),
+        )
 
     def delete_world(self, world_id: str) -> bool:
         """删除世界及其所有实体/轮次/历史（外键级联）；返回是否删除成功。"""
@@ -737,6 +1067,7 @@ class Storage:
         reverse = negate_diff(diff)
         with self._db.transaction() as conn:
             self._apply_diff(conn, world_id, reverse)  # 状态：应用反向 diff
+            self._rollback_storylets(conn, world_id, turn_num, exact_turn=True)  # 状态：回放切片快照
             conn.execute(  # 状态：删除已撤销轮次
                 "DELETE FROM recent_turns WHERE world_id = ? AND turn_num = ?",
                 (world_id, turn_num),
@@ -770,6 +1101,9 @@ class Storage:
             for t in ordered:
                 diff = t["state_diff"] or {}
                 self._apply_diff(conn, world_id, negate_diff(diff))  # 状态：倒序反转
+            self._rollback_storylets(
+                conn, world_id, int(turn_num), exact_turn=False
+            )  # 状态：回放 >= 目标轮次的切片快照
             conn.execute(  # 状态：批量删除已撤销轮次
                 "DELETE FROM recent_turns WHERE world_id = ? AND turn_num >= ?",
                 (world_id, int(turn_num)),
@@ -880,11 +1214,12 @@ class Storage:
     # ============================================
 
     def export_world(self, world_id: str) -> Optional[dict]:
-        """导出某世界全量数据（五表原始行），供全量存档；世界不存在返回 None。
+        """导出某世界全量数据（各表原始行），供全量存档；世界不存在返回 None。
 
         JSON 列保持库内原始文本（player_ids/global_flags/attributes_and_skills/
         inventory/tags/background/context_data/state_diff/clues/revealed_clues），
-        import_world 直插即可。scene_notes 为迁移 9 新增，旧存档无该键。
+        import_world 直插即可。scene_notes 为迁移 9 新增、world_storylets 与
+        storylet_history 为迁移 11 新增，旧存档无这些键时导入按空列表降级。
         """
         if self.get_world(world_id) is None:
             return None
@@ -907,12 +1242,22 @@ class Storage:
                 "SELECT * FROM scene_notes WHERE world_id = ? ORDER BY scene_key",
                 (world_id,),
             ).fetchall()
+            storylets = conn.execute(
+                "SELECT * FROM world_storylets WHERE world_id = ? ORDER BY id",
+                (world_id,),
+            ).fetchall()
+            storylet_history = conn.execute(
+                "SELECT * FROM storylet_history WHERE world_id = ? ORDER BY id",
+                (world_id,),
+            ).fetchall()
         return {
             "world": dict(world),
             "entities": [dict(r) for r in entities],
             "turns": [dict(r) for r in turns],
             "history": [dict(r) for r in history],
             "scene_notes": [dict(r) for r in scenes],
+            "world_storylets": [dict(r) for r in storylets],
+            "storylet_history": [dict(r) for r in storylet_history],
         }
 
     def import_world(self, data: dict, world_id: str) -> None:
@@ -920,6 +1265,7 @@ class Storage:
 
         world_id 统一改写为导入目标（支持存档改名恢复）；chat_history_all 的
         AUTOINCREMENT id 不保留（重新分配，id 仅审计用）；单事务原子，失败整体回滚。
+        world_storylets / storylet_history 缺省为空列表，兼容迁移 11 前的老存档。
         """
         if self.get_world(world_id) is not None:
             raise StorageError(f"目标世界已存在: {world_id}，请先删除")
@@ -928,6 +1274,9 @@ class Storage:
         turns = list(data.get("turns") or [])
         history = list(data.get("history") or [])
         scenes = list(data.get("scene_notes") or [])  # 状态：旧存档无该键，按空处理
+        storylets = list(data.get("world_storylets") or [])  # 状态：旧存档无该键，按空处理
+        storylet_history = list(data.get("storylet_history") or [])
+        storylet_history.sort(key=lambda h: int(h.get("id", 0) or 0))
         with self._db.transaction() as conn:
             # 世界行：world_id 改写，其余列保留（含迁移列 global_recap/module_name/status/
             # combat_runtime/active_scene_key/table_profile——显式列清单，漏列会静默回落默认值）
@@ -1015,6 +1364,40 @@ class Storage:
                         s.get("revealed_clues", "[]"),
                         s.get("arrival_snapshot", ""),
                         s.get("updated_at_turn", 0),
+                    ],
+                )
+            # 动态切片池：world_id 改写，repeatable 保持整型原文
+            stcols = [
+                "world_id", "id", "title", "when_cond", "content", "repeatable",
+                "status", "source", "updated_at_turn",
+            ]
+            for st in storylets:
+                conn.execute(
+                    f"INSERT INTO world_storylets ({', '.join(stcols)}) "
+                    f"VALUES ({', '.join('?' * len(stcols))})",
+                    [
+                        world_id,
+                        st.get("id", ""),
+                        st.get("title", ""),
+                        st.get("when_cond", ""),
+                        st.get("content", ""),
+                        1 if st.get("repeatable") else 0,
+                        st.get("status", "active"),
+                        st.get("source", "module"),
+                        st.get("updated_at_turn", 0),
+                    ],
+                )
+            # 切片快照日志：id 不保留（重新自增），按原 id 顺序插入以保序
+            shcols = ["world_id", "turn_num", "storylet_id", "prev_row_json"]
+            for sh in storylet_history:
+                conn.execute(
+                    f"INSERT INTO storylet_history ({', '.join(shcols)}) "
+                    f"VALUES ({', '.join('?' * len(shcols))})",
+                    [
+                        world_id,
+                        sh.get("turn_num", 0),
+                        sh.get("storylet_id", ""),
+                        sh.get("prev_row_json"),
                     ],
                 )
 

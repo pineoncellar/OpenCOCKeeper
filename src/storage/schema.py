@@ -5,7 +5,8 @@
 @Note     :   单库多世界；entities/recent_turns/chat_history_all/scene_notes 均外键关联
              world_state，ON DELETE CASCADE 保证删世界时级联清理，杜绝孤儿数据；
              迁移 1 为 world_state 补充 global_recap 宏观前情提要列；
-             迁移 9 与迁移 10 为 callable（ALTER 无 IF NOT EXISTS，需先 PRAGMA 预检）
+             迁移 9 与迁移 10 为 callable（ALTER 无 IF NOT EXISTS，需先 PRAGMA 预检）；
+             迁移 11 新增 world_storylets 动态切片池与 storylet_history 快照日志
 """
 
 from __future__ import annotations
@@ -71,6 +72,59 @@ def _migrate_table_profile(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE world_state ADD COLUMN table_profile TEXT NOT NULL DEFAULT ''"
         )
+
+
+# ============================================
+# 迁移 11：动态 Storylets 池与快照日志
+# ============================================
+
+
+def _migrate_storylets(conn: sqlite3.Connection) -> None:
+    """建 world_storylets 与 storylet_history 两张表。
+
+    world_storylets 存世界级动态切片池（模组克隆卡与运行时动态卡同池）；
+    storylet_history 记录每次变更前整行快照，供 undo_turn / undo_from 精确回档，
+    不侵入 state_diff 四分区。两表均用 CREATE IF NOT EXISTS，重复迁移幂等。
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS world_storylets (
+            world_id        TEXT NOT NULL,
+            id              TEXT NOT NULL,
+            title           TEXT NOT NULL DEFAULT '',
+            when_cond       TEXT NOT NULL DEFAULT '',
+            content         TEXT NOT NULL DEFAULT '',
+            repeatable      INTEGER NOT NULL DEFAULT 0,
+            status          TEXT NOT NULL DEFAULT 'active'
+                            CHECK (status IN ('active', 'consumed', 'retired')),
+            source          TEXT NOT NULL DEFAULT 'module'
+                            CHECK (source IN ('module', 'dynamic')),
+            updated_at_turn INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (world_id, id),
+            FOREIGN KEY (world_id) REFERENCES world_state(world_id) ON DELETE CASCADE
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_world_storylets_status "
+        "ON world_storylets(world_id, status)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS storylet_history (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            world_id      TEXT NOT NULL,
+            turn_num      INTEGER NOT NULL,
+            storylet_id   TEXT NOT NULL,
+            prev_row_json TEXT,
+            FOREIGN KEY (world_id) REFERENCES world_state(world_id) ON DELETE CASCADE
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_storylet_history_turn "
+        "ON storylet_history(world_id, turn_num, id)"
+    )
 
 
 # 迁移脚本：每个元素是一组单条 SQL 语句或一个 callable(conn)，列表索引即 schema 版本号
@@ -185,4 +239,7 @@ MIGRATIONS: list[Migration] = [
     # 迁移 10：world_state.table_profile 玩家风格侧写（后台双轨固化写回的自然语言侧写）
     # （callable，内部先 PRAGMA 预检再 ALTER，见文件上方 _migrate_table_profile）
     _migrate_table_profile,
+    # 迁移 11：world_storylets 动态切片池 + storylet_history 变更前快照日志
+    # （callable，内部 CREATE IF NOT EXISTS，见文件上方 _migrate_storylets）
+    _migrate_storylets,
 ]

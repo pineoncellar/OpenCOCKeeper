@@ -1,0 +1,542 @@
+# -*- coding: utf-8 -*-
+"""
+@File     :   test_storylets_storage.py
+@Desc     :   步骤 1 存储层测试：迁移 11 幂等、Storylets CRUD/克隆/Patch 护栏、
+             精确回档（undo_turn / undo_from）与 world_save 导出导入
+@Note     :   全程使用 conftest 的独立临时库与 900 段 world_id，不触碰真实 data/app.db
+"""
+
+from __future__ import annotations
+
+from src.core.db import Database
+from src.memory.fake import FakeMemory
+from src.storage.schema import MIGRATIONS
+from src.storage.storage import Storage
+from src.tools import world_save as ws
+
+
+def _cards_without_world(rows):
+    """去掉 world_id 后比较卡片内容，用于改名恢复断言。"""
+    return [{k: v for k, v in r.items() if k != "world_id"} for r in rows]
+
+
+def _sample_items():
+    return [
+        {
+            "id": "s_visit",
+            "title": "拜访事务所",
+            "when": "玩家决定前往事务所调查",
+            "content": "事务所门廊的铜牌已经发绿。",
+            "repeatable": False,
+        },
+        {
+            "id": "s_rumor",
+            "title": "街头传闻",
+            "when": "玩家在酒馆打听消息",
+            "content": "酒保压低声音说起码头失踪案。",
+            "repeatable": True,
+        },
+    ]
+
+
+# ====================================================================
+# 迁移 11
+# ====================================================================
+
+
+def test_migration_11_tables_and_idempotent(tmp_path):
+    """旧库补齐迁移 11 后两表齐备，重复 migrate 不报错。"""
+    db = Database(tmp_path / "old_storylets.db")
+    db.migrate(MIGRATIONS[:11])
+    assert db.user_version() == 11
+    s = Storage(db=db)
+    assert db.user_version() == len(MIGRATIONS)
+    s.migrate()  # 状态：重复迁移保持幂等
+    conn = db.connect()
+    tables = {
+        r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    indexes = {
+        r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+        )
+    }
+    storylet_cols = [r[1] for r in conn.execute("PRAGMA table_info(world_storylets)")]
+    history_cols = [r[1] for r in conn.execute("PRAGMA table_info(storylet_history)")]
+    conn.close()
+    assert {"world_storylets", "storylet_history"} <= tables
+    assert {
+        "idx_world_storylets_status",
+        "idx_storylet_history_turn",
+    } <= indexes
+    assert storylet_cols == [
+        "world_id", "id", "title", "when_cond", "content", "repeatable",
+        "status", "source", "updated_at_turn",
+    ]
+    assert history_cols == [
+        "id", "world_id", "turn_num", "storylet_id", "prev_row_json",
+    ]
+
+
+# ====================================================================
+# seed / list / get
+# ====================================================================
+
+
+def test_seed_storylets_idempotent_and_filters_dirty(storage, world_id):
+    """克隆幂等、脏项跳过、排序与 repeatable 解码正确。"""
+    items = _sample_items() + [
+        {"id": "", "when": "缺 id", "content": "x"},
+        {"id": "s_empty_when", "when": "   ", "content": "x"},
+    ]
+    assert storage.seed_storylets(world_id, items, turn_num=0) == 2
+    assert storage.seed_storylets(world_id, items, turn_num=0) == 0
+    rows = storage.list_storylets(world_id)
+    assert [r["id"] for r in rows] == ["s_rumor", "s_visit"]
+    by_id = {r["id"]: r for r in rows}
+    assert by_id["s_visit"]["repeatable"] is False
+    assert by_id["s_rumor"]["repeatable"] is True
+    assert by_id["s_visit"]["status"] == "active"
+    assert by_id["s_visit"]["source"] == "module"
+    assert by_id["s_visit"]["when_cond"] == "玩家决定前往事务所调查"
+    assert storage.get_storylet(world_id, "s_visit")["title"] == "拜访事务所"
+    assert storage.get_storylet(world_id, "missing") is None
+
+
+def test_seed_storylets_turn0_rollback(storage, world_id):
+    """开场 Turn 0 克隆后 undo_turn(world_id, 0) 清空全部切片与快照。"""
+    storage.append_turn(world_id, turn_num=0, state_diff={})
+    assert storage.seed_storylets(world_id, _sample_items(), turn_num=0) == 2
+    assert len(storage.list_storylets(world_id)) == 2
+    storage.undo_turn(world_id, 0)
+    assert storage.list_storylets(world_id) == []
+    data = storage.export_world(world_id)
+    assert data["storylet_history"] == []
+
+
+# ====================================================================
+# apply_storylet_patches
+# ====================================================================
+
+
+def test_apply_storylet_patches_all_ops(storage, world_id):
+    """consume / retire / update / add 全部生效，未知 op 记入 skipped。"""
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    result = storage.apply_storylet_patches(
+        world_id,
+        1,
+        [
+            {"op": "consume", "id": "s_visit"},
+            {"op": "retire", "id": "s_rumor"},
+            {
+                "op": "update",
+                "id": "s_visit",
+                "content": "门廊的铜牌已经彻底发黑。",
+                "repeatable": True,
+            },
+            {
+                "op": "add",
+                "id": "s_dynamic",
+                "title": "码头夜雾",
+                "when": "玩家在夜间靠近码头",
+                "content": "浓雾里传来铁链拖地声。",
+                "repeatable": False,
+            },
+            {"op": "delete", "id": "s_visit"},
+        ],
+    )
+    assert len(result["applied"]) == 4
+    assert len(result["skipped"]) == 1
+    assert result["skipped"][0]["reason"] == "unknown_op"
+    visit = storage.get_storylet(world_id, "s_visit")
+    assert visit["status"] == "consumed"
+    assert visit["content"] == "门廊的铜牌已经彻底发黑。"
+    assert visit["repeatable"] is True
+    assert visit["updated_at_turn"] == 1
+    assert storage.get_storylet(world_id, "s_rumor")["status"] == "retired"
+    dynamic = storage.get_storylet(world_id, "s_dynamic")
+    assert dynamic["status"] == "active"
+    assert dynamic["source"] == "dynamic"
+    assert dynamic["when_cond"] == "玩家在夜间靠近码头"
+    assert storage.get_storylet(world_id, "s_visit") is not None  # 禁止物理删行
+
+
+def test_patch_guardrails_allowed_ids_max_and_truncate(storage, world_id):
+    """局部结算白名单、上限拦截、重名拦截与正文截断。"""
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    # 局部结算：拒绝 add，且只能改命中卡
+    local = storage.apply_storylet_patches(
+        world_id,
+        1,
+        [
+            {"op": "add", "id": "s_new", "when": "x", "content": "y"},
+            {"op": "consume", "id": "s_visit"},
+            {"op": "retire", "id": "s_rumor"},
+        ],
+        allowed_ids={"s_visit"},
+    )
+    assert [e["id"] for e in local["applied"]] == ["s_visit"]
+    reasons = {e["id"]: e["reason"] for e in local["skipped"]}
+    assert reasons["s_new"] == "add_forbidden_in_local_settle"
+    assert reasons["s_rumor"] == "id_not_allowed"
+
+    # 重名 + max_add + 截断
+    global_result = storage.apply_storylet_patches(
+        world_id,
+        2,
+        [
+            {"op": "add", "id": "s_visit", "when": "重名", "content": "x"},
+            {
+                "op": "add",
+                "id": "s_long",
+                "when": "玩家阅读档案",
+                "content": "   " + "甲" * 30 + "   ",
+                "repeatable": True,
+            },
+            {"op": "add", "id": "s_extra", "when": "玩家离开", "content": "x"},
+        ],
+        max_add=1,
+        max_content_chars=10,
+    )
+    assert [e["id"] for e in global_result["applied"]] == ["s_long"]
+    assert storage.get_storylet(world_id, "s_long")["content"] == "甲" * 10
+    reasons = {e["id"]: e["reason"] for e in global_result["skipped"]}
+    assert reasons["s_visit"] == "duplicate_id"
+    assert reasons["s_extra"] == "max_add_reached"
+
+    # max_active：当前 active 仅 s_long 一张，把上限设为 1 后 add 被拦
+    capped = storage.apply_storylet_patches(
+        world_id,
+        3,
+        [{"op": "add", "id": "s_capped", "when": "x", "content": "y"}],
+        max_active=1,
+    )
+    assert capped["applied"] == []
+    assert capped["skipped"][0]["reason"] == "max_active_reached"
+
+
+def test_patch_same_batch_retire_then_add_frees_max_active_slot(storage, world_id):
+    """同批先 retire 释放活跃名额，后续 add 在 max_active 边界下仍可写入。"""
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    result = storage.apply_storylet_patches(
+        world_id,
+        1,
+        [
+            {"op": "retire", "id": "s_visit"},
+            {
+                "op": "add",
+                "id": "s_dock_fog",
+                "title": "码头夜雾",
+                "when": "玩家夜间靠近码头",
+                "content": "浓雾里传来铁链拖地声。",
+                "repeatable": False,
+            },
+        ],
+        max_active=2,
+    )
+    assert [e["id"] for e in result["applied"]] == ["s_visit", "s_dock_fog"]
+    assert result["skipped"] == []
+    assert storage.get_storylet(world_id, "s_visit")["status"] == "retired"
+    assert storage.get_storylet(world_id, "s_dock_fog")["status"] == "active"
+
+
+def test_patch_add_requires_when_content_and_parses_repeatable_strings(
+    storage, world_id
+):
+    """add 拒绝缺 when/content 的脏项，字符串 false/0 正确解析为不可重复。"""
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    result = storage.apply_storylet_patches(
+        world_id,
+        1,
+        [
+            {"op": "add", "id": "s_no_when", "when": "   ", "content": "正文"},
+            {"op": "add", "id": "s_no_content", "when": "触发", "content": "  "},
+            {
+                "op": "add",
+                "id": "s_false_str",
+                "when": "触发",
+                "content": "正文",
+                "repeatable": "false",
+            },
+            {
+                "op": "add",
+                "id": "s_zero_str",
+                "when": "触发",
+                "content": "正文",
+                "repeatable": "0",
+            },
+            {
+                "op": "add",
+                "id": "s_true_str",
+                "when": "触发",
+                "content": "正文",
+                "repeatable": "true",
+            },
+        ],
+    )
+    assert [e["id"] for e in result["applied"]] == [
+        "s_false_str",
+        "s_zero_str",
+        "s_true_str",
+    ]
+    reasons = {e["id"]: e["reason"] for e in result["skipped"]}
+    assert reasons["s_no_when"] == "missing_when"
+    assert reasons["s_no_content"] == "missing_content"
+    assert storage.get_storylet(world_id, "s_false_str")["repeatable"] is False
+    assert storage.get_storylet(world_id, "s_zero_str")["repeatable"] is False
+    assert storage.get_storylet(world_id, "s_true_str")["repeatable"] is True
+
+
+def test_patch_update_cannot_tamper_status(storage, world_id):
+    """update 即使携带 status 也不得改动卡片生命周期状态。"""
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    result = storage.apply_storylet_patches(
+        world_id,
+        1,
+        [
+            {
+                "op": "update",
+                "id": "s_visit",
+                "status": "retired",
+                "content": "门廊铜牌已经发黑。",
+            },
+            {"op": "update", "id": "s_rumor", "status": "consumed"},
+        ],
+    )
+    assert [e["id"] for e in result["applied"]] == ["s_visit", "s_rumor"]
+    visit = storage.get_storylet(world_id, "s_visit")
+    assert visit["status"] == "active"
+    assert visit["content"] == "门廊铜牌已经发黑。"
+    assert storage.get_storylet(world_id, "s_rumor")["status"] == "active"
+
+
+def test_patch_require_turn_exists_rejects_undone_turn(storage, world_id):
+    """require_turn_exists=True 时，已被回档撤销的轮次整批拒绝且不留孤儿历史。"""
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    storage.append_turn(world_id, turn_num=1, state_diff={})
+    storage.undo_turn(world_id, 1)
+    result = storage.apply_storylet_patches(
+        world_id,
+        1,
+        [{"op": "consume", "id": "s_visit"}],
+        require_turn_exists=True,
+    )
+    assert result == {
+        "applied": [],
+        "skipped": [{"reason": "turn_undone", "turn_num": 1}],
+    }
+    assert storage.get_storylet(world_id, "s_visit")["status"] == "active"
+    history = storage.export_world(world_id)["storylet_history"]
+    assert all(row["turn_num"] == 0 for row in history)
+
+    # 轮次仍存在时照常写入，开场轮 0 不受存在性校验限制
+    storage.append_turn(world_id, turn_num=2, state_diff={})
+    ok = storage.apply_storylet_patches(
+        world_id,
+        2,
+        [{"op": "consume", "id": "s_visit"}],
+        require_turn_exists=True,
+    )
+    assert [e["id"] for e in ok["applied"]] == ["s_visit"]
+    assert storage.get_storylet(world_id, "s_visit")["status"] == "consumed"
+
+
+# ====================================================================
+# 精确回档
+# ====================================================================
+
+
+def test_undo_turn_restores_consume_update_add(storage, world_id):
+    """单轮回档精确还原消费、改写与新增。"""
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    before = storage.list_storylets(world_id)
+    storage.append_turn(world_id, turn_num=1, state_diff={})
+    storage.apply_storylet_patches(
+        world_id,
+        1,
+        [
+            {"op": "consume", "id": "s_visit"},
+            {"op": "update", "id": "s_rumor", "content": "被改写的内容"},
+            {"op": "add", "id": "s_new", "when": "触发", "content": "新增内容"},
+        ],
+    )
+    assert storage.get_storylet(world_id, "s_visit")["status"] == "consumed"
+    assert storage.get_storylet(world_id, "s_rumor")["content"] == "被改写的内容"
+    assert storage.get_storylet(world_id, "s_new") is not None
+
+    storage.undo_turn(world_id, 1)
+    assert storage.list_storylets(world_id) == before
+    assert storage.get_storylet(world_id, "s_new") is None
+    history = storage.export_world(world_id)["storylet_history"]
+    assert len(history) == 2
+    assert {row["turn_num"] for row in history} == {0}
+
+
+def test_undo_same_turn_multiple_updates_and_consume_replays_reverse(
+    storage, world_id
+):
+    """同一轮内多次 update 后 consume，回档按快照逆序回放还原到本轮之前。"""
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    before = storage.list_storylets(world_id)
+    storage.append_turn(world_id, turn_num=1, state_diff={})
+    storage.apply_storylet_patches(
+        world_id,
+        1,
+        [{"op": "update", "id": "s_visit", "content": "第一版内容"}],
+    )
+    storage.apply_storylet_patches(
+        world_id,
+        1,
+        [{"op": "update", "id": "s_visit", "content": "第二版内容"}],
+    )
+    storage.apply_storylet_patches(
+        world_id,
+        1,
+        [{"op": "consume", "id": "s_visit"}],
+    )
+    card = storage.get_storylet(world_id, "s_visit")
+    assert card["content"] == "第二版内容"
+    assert card["status"] == "consumed"
+
+    storage.undo_turn(world_id, 1)
+    assert storage.list_storylets(world_id) == before
+    history_turns = {
+        row["turn_num"]
+        for row in storage.export_world(world_id)["storylet_history"]
+    }
+    assert history_turns == {0}
+
+
+def test_undo_from_restores_multiple_turns(storage, world_id):
+    """多轮回档按快照逆序还原，并清理对应快照行。"""
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    storage.append_turn(world_id, turn_num=1, state_diff={})
+    storage.apply_storylet_patches(
+        world_id,
+        1,
+        [
+            {"op": "consume", "id": "s_visit"},
+            {"op": "add", "id": "s_c1", "when": "第一轮触发", "content": "第一版"},
+        ],
+    )
+    after_turn1 = storage.list_storylets(world_id)
+    storage.append_turn(world_id, turn_num=2, state_diff={})
+    storage.apply_storylet_patches(
+        world_id,
+        2,
+        [
+            {"op": "update", "id": "s_c1", "content": "第二版"},
+            {"op": "add", "id": "s_c2", "when": "第二轮触发", "content": "新增二"},
+        ],
+    )
+    storage.append_turn(world_id, turn_num=3, state_diff={})
+    storage.apply_storylet_patches(
+        world_id,
+        3,
+        [
+            {"op": "retire", "id": "s_c2"},
+            {"op": "add", "id": "s_c3", "when": "第三轮触发", "content": "新增三"},
+        ],
+    )
+
+    storage.undo_from(world_id, 2)
+    assert storage.list_storylets(world_id) == after_turn1
+    assert storage.get_storylet(world_id, "s_c1")["content"] == "第一版"
+    assert storage.get_storylet(world_id, "s_c2") is None
+    assert storage.get_storylet(world_id, "s_c3") is None
+    assert storage.get_storylet(world_id, "s_visit")["status"] == "consumed"
+    history_turns = {
+        row["turn_num"]
+        for row in storage.export_world(world_id)["storylet_history"]
+    }
+    assert history_turns == {0, 1}
+
+    storage.undo_from(world_id, 1)
+    assert storage.get_storylet(world_id, "s_visit")["status"] == "active"
+    assert storage.get_storylet(world_id, "s_c1") is None
+
+
+# ====================================================================
+# 导出导入与 world_save
+# ====================================================================
+
+
+def test_export_import_roundtrip_keeps_storylets(storage, world_id):
+    """导出后改名导入：卡片池与快照日志完整恢复且可继续回档。"""
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    storage.append_turn(world_id, turn_num=1, state_diff={})
+    storage.apply_storylet_patches(
+        world_id,
+        1,
+        [{"op": "consume", "id": "s_visit"}],
+    )
+    data = storage.export_world(world_id)
+    assert len(data["world_storylets"]) == 2
+    assert len(data["storylet_history"]) == 3
+
+    target = "world_storylets_restored"
+    storage.import_world(data, target)
+    assert _cards_without_world(storage.list_storylets(target)) == _cards_without_world(
+        storage.list_storylets(world_id)
+    )
+    assert storage.get_storylet(target, "s_visit")["status"] == "consumed"
+    assert len(storage.export_world(target)["storylet_history"]) == 3
+    # 导入后仍可按快照精确回档（存档内已有第 1 轮记录）
+    storage.undo_turn(target, 1)
+    assert storage.get_storylet(target, "s_visit")["status"] == "active"
+
+
+def test_import_legacy_snapshot_without_storylets(storage, world_id):
+    """旧存档缺 world_storylets / storylet_history 键时优雅降级为空列表。"""
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    data = storage.export_world(world_id)
+    data.pop("world_storylets")
+    data.pop("storylet_history")
+    target = "world_storylets_legacy"
+    storage.import_world(data, target)
+    assert storage.list_storylets(target) == []
+    assert storage.export_world(target)["storylet_history"] == []
+
+
+async def test_save_restore_world_keeps_storylets(
+    storage, world_id, tmp_path, monkeypatch
+):
+    """/world save 到 /world load -save 恢复后卡片池与快照保真。"""
+    backup_root = tmp_path / "backups"
+    monkeypatch.setattr(ws, "_backup_root", lambda: backup_root)
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    storage.append_turn(world_id, turn_num=1, state_diff={})
+    storage.apply_storylet_patches(
+        world_id,
+        1,
+        [
+            {"op": "consume", "id": "s_visit"},
+            {"op": "add", "id": "s_dyn", "when": "动态触发", "content": "动态卡"},
+        ],
+    )
+    before = storage.list_storylets(world_id)
+    mem = FakeMemory(storage=storage)
+    ws.save_world(storage, mem, world_id, "s_storylets")
+
+    restored = "world_storylets_from_save"
+    await ws.restore_world(storage, mem, None, restored, "s_storylets")
+    assert _cards_without_world(storage.list_storylets(restored)) == _cards_without_world(
+        before
+    )
+    assert storage.get_storylet(restored, "s_dyn")["source"] == "dynamic"
+    history = storage.export_world(restored)["storylet_history"]
+    assert len(history) == 4
+    storage.undo_turn(restored, 1)
+    assert storage.get_storylet(restored, "s_visit")["status"] == "active"
+    assert storage.get_storylet(restored, "s_dyn") is None
+
+
+def test_delete_world_cascades_storylets(storage, world_id):
+    """删除世界级联清理切片池与快照日志。"""
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    assert storage.delete_world(world_id) is True
+    assert storage.list_storylets(world_id) == []
+    data = storage.export_world(world_id)
+    assert data is None
