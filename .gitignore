@@ -238,8 +238,9 @@ data/
 *.sqlite3
 *.sqlite3-journal
 
-# 历史草稿、实施计划与调研归档（不入库，现行架构文档留在 docs/ 根目录）
+# 历史归档与临时设计讨论草稿（不入库，现行架构文档留在 docs/ 根目录）
 docs/history/
+docs/tmp/
 
 # 运行期分词缓存与本地工具临时产物
 jieba.cache
