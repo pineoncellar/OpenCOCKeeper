@@ -6,23 +6,25 @@
 
 ---
 
-## SQLite 五表结构
+## SQLite 七表结构
 
 系统使用单库多世界模式，所有业务表以 `world_id` 隔离，由 `src/storage/schema.py` 的版本迁移自动建表与升级。
 
 | 表名 | 职责 | 关键字段 |
 |---|---|---|
 | `world_state` | 世界全局状态与长期摘要 | `module_name`、`global_flags`、`global_recap`、`table_profile`、`active_scene_key`、`combat_runtime` |
-| `entities` | 调查员与 NPC 面板账本 | `entity_type`、`hp`/`san`/`mp` 及上限、`attributes_and_skills`、`inventory`、`tags` |
-| `turns` | 导演视角逐轮事件与可逆差异 | `turn_num`、`player_action`、`narrative_directive`、`state_diff`、`solidified` |
-| `player_history` | 玩家可见演播历史 | `turn_num`、`player_action`、`narration` |
-| `scene_notes` | 局部场景冷热双列手记 | `scene_key`、`base_note`、`clues`、`revealed_clues`、`arrival_snapshot` |
+| `entities` | 调查员与 NPC 面板账本 | `type`、`hp`/`san`/`mp` 及上限、`attributes_and_skills`、`inventory`、`tags` |
+| `recent_turns` | 导演视角逐轮事件与可逆差异 | `turn_num`、`context_data`、`state_diff`、`solidified` |
+| `chat_history_all` | 完整对话冷备流水 | `role`、`content`、`created_at` |
+| `scene_notes` | 局部场景环境与 NPC 心智手记 | `scene_key`、`scene_name`、`base_note`、`arrival_snapshot`、`updated_at_turn` |
+| `world_storylets` | 世界级动态剧情切片池 | `id`、`title`、`when_cond`、`content`、`repeatable`、`status`、`source` |
+| `storylet_history` | 切片变更前整行快照日志 | `turn_num`、`storylet_id`、`prev_row_json` |
 
-## 四分区可逆账本与回档
+## 三分区可逆账本与切片回档
 
-`Storage.apply_turn_change` 在单事务内写入 `turns` 与 `player_history` 并应用 `state_diff`。每个 `state_diff` 最多包含四个分区：`entities`（数值与背包增删）、`tags`（实体标签增删）、`world`（全局标志与场景/战斗状态切换）、`scene`（`revealed_clues` 解锁记录）。
+`Storage.commit_turn` 在单事务内写入 `recent_turns` 并应用 `state_diff`。每个 `state_diff` 包含三个分区：`numeric_changes`（实体数值增量）、`tags`（实体标签增删）、`inventory`（背包物品增删）。
 
-执行 `/rollback` 时，`Storage.undo_from(world_id, start_turn)` 倒序逆转 `turn_num >= start_turn` 的每一轮 `state_diff` 并删除对应轮次记录，随后由 `Memory.undo` 按 `turn_num >= start_turn` 物理剔除 `Mem0` 中对应的语义记忆点。
+执行 `/rollback` 时，`Storage.undo_from(world_id, start_turn)` 在同一事务内先倒序逆转 `turn_num >= start_turn` 的 `state_diff` 并删除对应轮次记录，再按 `id DESC` 重放 `storylet_history` 将 `world_storylets` 精确还原至目标轮次之前；随后由 `Memory.undo` 按 `turn_num >= start_turn` 物理剔除 `Mem0` 中对应的语义记忆点。
 
 ## 后台双轨固化
 
@@ -30,6 +32,7 @@
 
 - **事实轨** — 从未固化轮次提炼原子事件写入 `Mem0`（按 `user_id=world_id` 与 `turn_num` 隔离），并滚动刷新 `world_state.global_recap`。
 - **风格轨** — 过滤 `[KP 主动结团]` 与 `（战斗轮自动推进）` 等纯机械轮后，跨多轮平滑修订 `world_state.table_profile`，刻画玩家的节奏偏好、情感温度与盘外招习惯。
+- **切片维护** — 固化周期完成后等待待决的局部结算结束，再执行周期性 `maintain_storylets`（`add` / `retire` / `update`），受 `max_active` 与单次新增上限约束。
 
 ## 全量存档与恢复
 

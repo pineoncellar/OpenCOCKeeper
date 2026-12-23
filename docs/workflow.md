@@ -12,13 +12,14 @@
 flowchart TD
     subgraph Import["模组导入期与世界开场期"]
         ModFile["模组文件（PDF / DOCX）"] --> Importer["Module Importer<br/>（/module import 或 WebUI 上传/重生成）"]
-        Importer --> Blueprint["模组级《全局故事大纲》<br/>data/modules/.blueprints/*.json"]
-        ModFile --> Opening["Opening Agent & Archivist（Turn 0）<br/>对齐 PC 背景开场 + 建立首份 scene_notes"]
+        Importer --> Blueprint["模组级《全局故事大纲》与初始 Storylets<br/>data/modules/.blueprints/*.json"]
+        ModFile --> Opening["Opening Agent & Archivist（Turn 0）<br/>对齐 PC 背景开场 + 克隆切片池 + 建首份 scene_notes"]
     end
 
     subgraph Runtime["单回合同步主链路"]
         Input["玩家输入"] --> Adapter["Adapter（映射 world_id）"]
-        Adapter --> Assembler["Assembler（纯函数四层装配 + 计算 token_budget）"]
+        Adapter --> Router["Archivist 轻量路由（fast 档）<br/>筛选本轮命中 Storylets（0..3 张）"]
+        Router --> Assembler["Assembler（纯函数四层装配 + 计算 token_budget）"]
         Assembler --> Mode{"combat_runtime.in_combat?"}
 
         Mode -->|"False"| Director["Director 自主循环"]
@@ -27,7 +28,7 @@ flowchart TD
         subgraph Tools["原子工具集"]
             direction LR
             Stats["check_and_update_stats<br/>（纯检定试算 / 追投 / 数值背包变更）"]
-            Tags["manage_tags & reveal_clue"]
+            Tags["manage_tags"]
             Scene["switch_scene & query_archivist & search_rule"]
             Strike["combat_resolve<br/>（支持 dry_run 试算与 override_hp_loss）"]
         end
@@ -38,29 +39,34 @@ flowchart TD
         Director -->|"NarrativeDirective"| Narrator["Narrator 无状态演播<br/>（接收大纲 + 检定区 + table_profile）"]
         Combat -->|"NarrativeDirective"| Narrator
 
-        Narrator --> Commit["apply_turn_change 原子落库<br/>（4 分区 state_diff + 玩家视角历史）"]
+        Narrator --> Commit["apply_turn_change 原子落库<br/>（3 分区 state_diff + 玩家视角历史）"]
         Commit --> Reply["返回玩家响应"]
     end
 
     subgraph Store["持久化存储层"]
-        SQLite[("SQLite（按 world_id 隔离）<br/>world_state / entities / scene_notes / recent_turns")]
+        SQLite[("SQLite（按 world_id 隔离）<br/>world_state / entities / scene_notes<br/>world_storylets / storylet_history / recent_turns")]
         Mem0[("Mem0 向量库（按 world_id + turn_num 隔离）")]
     end
 
     Blueprint -.->|"按 module_name 本地读取"| Assembler
     Opening --> SQLite
+    SQLite -.-> Router
     SQLite -.-> Assembler
     Tools <--> SQLite
     Tools <--> Mem0
     Commit --> SQLite
 
-    subgraph Background["回合后异步双轨固化"]
+    subgraph Background["回合后异步结算与双轨固化"]
+        Commit -.->|"单轮异步局部结算"| Settle["Storylets 结算（consume / update）"]
+        Settle --> SQLite
         Commit -.->|"on_turn_committed 非阻塞唤醒"| Worker["Consolidation Worker"]
         Worker -->|"事实轨"| Fact["提炼原子事件写 Mem0 + 刷新 global_recap"]
         Worker -->|"风格轨"| Profile["平滑归纳刷新 world_state.table_profile"]
+        Worker -->|"切片维护"| Maintain["周期性 Storylets 池维护（add / retire）"]
         Fact --> Mem0
         Fact --> SQLite
         Profile --> SQLite
+        Maintain --> SQLite
     end
 
     subgraph Eval["离线可回放评测基座"]
@@ -87,8 +93,8 @@ sequenceDiagram
     participant W as Consolidation Worker
 
     P->>A: 发送戏内行动
-    A->>DB: 读取 L2 模组全局大纲 + L3(global_recap, table_profile) + L4(面板, 活跃手记热视图, 近程对话)
-    Note over A,DB: 未解锁线索仅暴露门禁 gate，物理屏蔽 truth 正文
+    A->>DB: 读取 L2 模组全局大纲 + L3(global_recap, table_profile) + L4(面板, 活跃手记, 命中切片, 近程对话)
+    Note over A,DB: 未命中的 Storylets 正文不进入上下文，保持 L1–L3 缓存前缀稳定
     DB-->>A: 返回确定性数据
     A->>D: 提交 ContextBundle（纯函数装配 + 计算 token_budget）
     D->>TB: 回合入口发布 context_budget
@@ -134,13 +140,13 @@ flowchart LR
     end
 
     subgraph Tail["动态热态尾部（每回合变化）"]
-        L4["L4 实时现场层<br/>【全局标志】+ 【调查员状态】<br/>+ 【场景手记】与【线索门禁】热视图<br/>+ 近程历史对话 + 【本轮行动】"]
+        L4["L4 实时现场层<br/>【全局标志】+ 【调查员状态】<br/>+ 【场景手记】+ 【本轮触发切片】<br/>+ 近程历史对话 + 【本轮行动】"]
     end
 
     Prefix --> Tail
 
     subgraph Blocked["物理隔离区"]
-        B1["未解锁线索的 truth 真相正文"]
+        B1["未命中的 Storylets 切片正文"]
         B2["模组完整原文（仅 Module Importer 与 Archivist 读取）"]
     end
 
