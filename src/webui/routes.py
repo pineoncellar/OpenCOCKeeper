@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import asdict
 from typing import Optional
@@ -42,18 +43,22 @@ async def trace_stream(request: web.Request) -> web.StreamResponse:
 
     bus = get_trace_bus()
     world_filter: Optional[str] = request.query.get("world_id")
+    shutdown_event = request.app.get("shutdown_event")
 
-    # 状态：持续监听新事件，客户端断开时安全退出
-    async for event in bus.subscribe():
-        if world_filter and event.world_id != world_filter:
-            continue
-        payload = json.dumps(asdict(event), ensure_ascii=False)
-        try:
-            await resp.write(f"data: {payload}\n\n".encode("utf-8"))
-        except ConnectionResetError:
-            break
-        except Exception:
-            break
+    # 状态：持续监听新事件，服务端停机或客户端断开时安全退出
+    try:
+        async for event in bus.subscribe(stop_event=shutdown_event):
+            if world_filter and event.world_id != world_filter:
+                continue
+            payload = json.dumps(asdict(event), ensure_ascii=False)
+            try:
+                await resp.write(f"data: {payload}\n\n".encode("utf-8"))
+            except ConnectionResetError:
+                break
+            except Exception:
+                break
+    except asyncio.CancelledError:
+        pass
 
     return resp
 

@@ -100,10 +100,38 @@ class TraceBus:
             except asyncio.QueueEmpty:
                 pass
 
-    async def subscribe(self) -> AsyncGenerator[TraceEvent, None]:
-        """持续 yield 新事件，队列为空时 await。"""
-        while True:
-            yield await self._queue.get()
+    async def subscribe(
+        self, stop_event: Optional[asyncio.Event] = None
+    ) -> AsyncGenerator[TraceEvent, None]:
+        """持续 yield 新事件，队列为空时 await；传入 stop_event 时可响应停机立即退出。"""
+        if stop_event is None:
+            while True:
+                yield await self._queue.get()
+            return
+
+        stop_task = asyncio.create_task(stop_event.wait())
+        try:
+            while not stop_event.is_set():
+                get_task = asyncio.create_task(self._queue.get())
+                done, _ = await asyncio.wait(
+                    (get_task, stop_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if stop_task in done:
+                    get_task.cancel()
+                    try:
+                        await get_task
+                    except asyncio.CancelledError:
+                        pass
+                    break
+                yield get_task.result()
+        finally:
+            if not stop_task.done():
+                stop_task.cancel()
+                try:
+                    await stop_task
+                except asyncio.CancelledError:
+                    pass
 
     def get_snapshot(self, limit: int = 200) -> List[TraceEvent]:
         """获取当前快照（非破坏性读取），供前端初始加载历史事件。"""

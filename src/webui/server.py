@@ -148,6 +148,9 @@ def create_app(
     app["memory"] = memory
     app["worker"] = worker
     app["llm"] = llm
+    # 状态：停机信号，通知 SSE 等长连接处理器主动结束，避免 shutdown 干等超时
+    app["shutdown_event"] = asyncio.Event()
+    app.on_shutdown.append(_on_app_shutdown)
 
     # 状态：根路由 — 直接返回 index.html，避免 aiohttp 目录列表
     static_dir = _resolve_static_dir()
@@ -245,7 +248,7 @@ async def start_background(
 
     app = create_app(storage=storage, memory=memory, worker=worker, llm=llm)
     global _runner
-    _runner = web.AppRunner(app)
+    _runner = web.AppRunner(app, shutdown_timeout=3.0)
     await _runner.setup()
     site = web.TCPSite(_runner, host, port)
     await site.start()
@@ -256,25 +259,29 @@ async def start_background(
     return True
 
 
-async def stop_background() -> None:
-    """优雅停止后台 WebUI 服务：先关活动 WebSocket，再清理 runner。
+async def _on_app_shutdown(app: web.Application) -> None:
+    """aiohttp 停机钩子：唤醒 SSE 长连接并关闭活动 WebSocket，防止退出卡住。"""
+    shutdown_event = app.get("shutdown_event")
+    if isinstance(shutdown_event, asyncio.Event):
+        shutdown_event.set()
+    for ws in list(_active_ws):
+        try:
+            await ws.close(code=1001, message=b"server shutdown")
+        except Exception as e:  # noqa: BLE001  单条关闭失败不阻断整体
+            logger.debug(f"关闭 WebSocket 失败: {e}")
 
-    不先关 WebSocket 时，AppRunner.cleanup 会 server.shutdown(timeout=60) 等待
-    所有 handler 结束——而浏览器 Game 面板长连接让 /ws/game handler 一直阻塞，
-    导致 CLI /q 退出卡住最长近两分钟。主动 close(1001 going away) 后 handler
-    立即收到关闭事件退出，cleanup 即秒级完成。
+
+async def stop_background() -> None:
+    """优雅停止后台 WebUI 服务：先通知 SSE/WebSocket 长连接退场，再清理 runner。
+
+    不先结束长连接时，AppRunner.cleanup 会等待全部 handler 自然结束（默认 60s），
+    而浏览器挂载的 /ws/game 与 /api/trace/stream 会一直阻塞导致 Ctrl-C 假死。
     """
     global _runner
     if _runner is not None:
-        # 状态：关闭所有活动 WebSocket，code 1001 = 服务端主动离场
-        for ws in list(_active_ws):
-            try:
-                await ws.close(code=1001, message=b"server shutdown")
-            except Exception as e:  # noqa: BLE001  单条关闭失败不阻断整体
-                logger.debug(f"关闭 WebSocket 失败: {e}")
-        # 状态：让 handler 处理 close 帧后退出（短暂让出事件循环），再执行 cleanup
-        if _active_ws:
-            await asyncio.sleep(0.1)
+        await _on_app_shutdown(_runner.app)
+        # 状态：短暂让出事件循环，让 SSE / WebSocket 处理器完成收尾后再 cleanup
+        await asyncio.sleep(0.05)
         await _runner.cleanup()
         _runner = None
         logger.info("WebUI 后台服务已停止")

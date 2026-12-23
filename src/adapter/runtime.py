@@ -115,6 +115,7 @@ async def run_app(
         # 按 Python 3.11 取消计数语义，finally 内的 await 可正常执行
         pass
     finally:
+        print("\n正在关闭服务，请稍候...", flush=True)
         # 状态：先停 WebUI，再停 worker，最后释放 Memory 后端
         if webui_started:
             from src.webui.server import stop_background as _stop_webui
@@ -134,6 +135,7 @@ async def run_app(
             await memory.close()
         except BaseException as e:  # noqa: BLE001  关闭失败/取消均不影响退出码
             logger.debug(f"Memory 后端关闭失败: {e}")
+        print("服务已关闭，再见！", flush=True)
     return 0
 
 
