@@ -209,10 +209,10 @@ class GameClient {
     }
 
     _appendCheck(check) {
-        const name = check.name || '';
+        const name = check.skill_or_attribute || check.name || '';
         const roll = check.roll_value ?? '?';
-        const target = check.target_value ?? '?';
-        const rank = check.rank || '';
+        const target = check.threshold ?? check.target_value ?? '?';
+        const rank = check.success_level_label || check.rank || check.success_level || '';
         const block = document.createElement('div');
         block.className = 'game-msg check-card';
         block.innerHTML = `
