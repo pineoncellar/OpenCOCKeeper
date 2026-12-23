@@ -2,8 +2,8 @@
 """
 @File     :   scene.py
 @Desc     :   档案官（Archivist）场景服务：首次建档 / 重返核验 / 单步快查 三条互不干扰的路径
-@Note     :   红线：本模块不开工具闭环（快查为单次抽取）；active_scene_key 与 base_note/clues 是
-             程序权威软状态与客观资料，绝不进 state_diff——只有 revealed_clues 增量走第四分区；
+@Note     :   红线：本模块不开工具闭环（快查为单次抽取）；active_scene_key 与 base_note
+             是程序权威软状态与客观资料，绝不进 state_diff；
              建档失败一律抛 SceneError（不写半截手记、不切指针，可干净重试）；
              重返核验先做定向检索，检索为空即判现状维持 → 零 LLM 快路径
 """
@@ -81,57 +81,6 @@ def _parse_json(text: str) -> dict:
     if not isinstance(data, dict):
         raise SceneError("档案官输出不是 JSON 对象")
     return data
-
-
-def _clean_clues(raw: Any) -> List[dict]:
-    """归一化模型产出的线索数组：只留有 id 的项，补齐 gate/truth/retired 字段。"""
-    out: List[dict] = []
-    for item in raw or []:
-        if not isinstance(item, dict):
-            continue
-        clue_id = str(item.get("id") or "").strip()
-        if not clue_id:
-            continue
-        out.append(
-            {
-                "id": clue_id,
-                "gate": str(item.get("gate") or "").strip(),
-                "truth": str(item.get("truth") or "").strip(),
-                "retired": bool(item.get("retired", False)),
-            }
-        )
-    return out
-
-
-def merge_clues(old: List[dict], new: List[dict]) -> List[dict]:
-    """线索保留合并：既有 clue_id 一律不删，只接受新增 id 与字段更新（设计稿第十节）。
-
-    删除须显式 retired: true；模型漏填的空 gate/truth 不覆盖既有值（防重审把门禁抹白）。
-    """
-    merged = [dict(c) for c in (old or []) if isinstance(c, dict) and c.get("id")]
-    by_id = {c["id"]: c for c in merged}
-    for item in new or []:
-        clue_id = str(item.get("id") or "").strip()
-        if not clue_id:
-            continue
-        incoming = {
-            "id": clue_id,
-            "gate": str(item.get("gate") or "").strip(),
-            "truth": str(item.get("truth") or "").strip(),
-            "retired": bool(item.get("retired", False)),
-        }
-        current = by_id.get(clue_id)
-        if current is None:
-            merged.append(incoming)
-            by_id[clue_id] = incoming
-            continue
-        if incoming["gate"]:
-            current["gate"] = incoming["gate"]
-        if incoming["truth"]:
-            current["truth"] = incoming["truth"]
-        if incoming["retired"]:
-            current["retired"] = True  # 状态：退役标记只增不减，避免误复活
-    return merged
 
 
 def _next_scene_key(storage, world_id: str) -> str:
@@ -228,7 +177,7 @@ async def orchestrate_scene(
 async def _build(
     storage, llm, tier, world_id: str, target: str, module_name: str, turn_num: int
 ) -> SceneSwitchResult:
-    """首次建档：定向检索模组 → 生成底稿/门禁/入口快照 → 落库并切换活跃场景。"""
+    """首次建档：定向检索模组 → 生成底稿与入口快照 → 落库并切换活跃场景。"""
     # 状态：检索前先发中间态——首次对无缓存模组检索会先付一次划界调用，那段等待也要可见
     await _publish(
         "build", f"档案官正在检索模组，整理「{target}」的场景手记…", world_id, turn_num
@@ -255,7 +204,6 @@ async def _build(
         scene_key,
         scene_name=scene_name,
         base_note=base_note,
-        clues=merge_clues([], _clean_clues(data.get("clues"))),
         arrival_snapshot=snapshot,
         updated_at_turn=int(turn_num),
     )
@@ -339,8 +287,6 @@ async def _revisit(
         f"{get_prompt('scene.precheck')}\n\n"
         f"【场景名】{scene_name}\n\n"
         f"【旧手记底稿】\n{note['base_note'][:_NOTE_EXCERPT]}\n\n"
-        f"【既有线索门禁】\n{json.dumps(note['clues'], ensure_ascii=False)}\n\n"
-        f"【已解锁线索】\n{json.dumps(note['revealed_clues'], ensure_ascii=False)}\n\n"
         f"【离场期间前情提要】\n{delta[:_DELTA_EXCERPT]}\n\n"
         f"【模组变故锚点】\n{anchor}"
     )
@@ -365,10 +311,9 @@ async def _revisit(
         scene_key,
         scene_name=scene_name,
         base_note=base_note,
-        clues=merge_clues(note["clues"], _clean_clues(data.get("clues"))),
         arrival_snapshot=snapshot,
         updated_at_turn=int(turn_num),
-    )  # revealed_clues 不传 → 既有解锁记录原样保留
+    )
     storage.set_active_scene_key(world_id, scene_key)
     logger.info("重返核验状态突变 world=%s key=%s", world_id, scene_key)
     return SceneSwitchResult(

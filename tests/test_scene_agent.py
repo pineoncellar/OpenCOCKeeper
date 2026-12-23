@@ -2,8 +2,8 @@
 """
 @File     :   test_scene_agent.py
 @Desc     :   场景服务与场景匹配测试：同名分级匹配（含歧义）、首次建档与全文兜底、
-             重返核验现状维持零 LLM / 状态突变增量修订且保留解锁记录、空产出拒绝落库、单步快查
-@Note     :   契约见 docs/Archivist设计.md 第八（key 与消歧）、十（clue_id 保留合并）、
+             重返核验现状维持零 LLM / 状态突变增量修订、空产出拒绝落库、单步快查
+@Note     :   契约见 docs/Archivist设计.md 第八（key 与消歧）、
              十二（重返核验协议）节；全程 FakeLLM + 真实 Storage（tmp 库），零网络
 """
 
@@ -13,7 +13,7 @@ import json
 
 import pytest
 
-from src.agent.scene import merge_clues, orchestrate_scene, quick_lookup
+from src.agent.scene import orchestrate_scene, quick_lookup
 from src.core.exceptions import SceneError
 from src.llm.fake import FakeLLM
 from src.tools.scene import match_scene, normalize_scene_name
@@ -27,8 +27,6 @@ def _note(
     scene_key: str = SCENE_KEY,
     scene_name: str = "玛丽家",
     *,
-    clues=None,
-    revealed=None,
     snapshot: str = "双层木构旧宅，窗帘紧闭",
     base_note: str = "# 场景手记：玛丽家\n### 1. 场景风貌与公开陈设\n- 环境基调：阴冷潮湿",
 ) -> dict:
@@ -36,8 +34,6 @@ def _note(
         "scene_key": scene_key,
         "scene_name": scene_name,
         "base_note": base_note,
-        "clues": clues or [],
-        "revealed_clues": revealed or [],
         "arrival_snapshot": snapshot,
         "updated_at_turn": 1,
     }
@@ -48,9 +44,6 @@ def _build_payload(**overrides) -> str:
         "scene_name": "玛丽家",
         "arrival_snapshot": "建筑位于林缘尽头，外墙木板受潮发黑，窗帘紧闭",
         "base_note": "# 场景手记：玛丽家\n### 1. 场景风貌与公开陈设\n- 环境基调：阴冷潮湿",
-        "clues": [
-            {"id": "clue_closet_blood", "gate": "搜查衣柜内部 OR 侦查普通成功", "truth": "衣柜里藏着血衣"}
-        ],
     }
     payload.update(overrides)
     return json.dumps(payload, ensure_ascii=False)
@@ -62,10 +55,6 @@ def _precheck_payload(**overrides) -> str:
         "reason": "玛丽已死在卧室，屋内被翻动",
         "arrival_snapshot": "原本紧闭的大门竟虚掩着一条缝，屋内没有任何声响",
         "base_note": "# 场景手记：玛丽家\n### 1. 场景风貌与公开陈设\n- 玛丽倒在卧室血泊中，空气中有铁锈味",
-        "clues": [
-            {"id": "clue_closet_blood", "gate": "搜查衣柜内部", "truth": "衣柜里藏着血衣"},
-            {"id": "clue_cigarette", "gate": "侦查卧室地板", "truth": "凶手遗留的烟头"},
-        ],
     }
     payload.update(overrides)
     return json.dumps(payload, ensure_ascii=False)
@@ -136,35 +125,6 @@ def test_match_scene_token_overlap_fallback():
 
 
 # ====================================================================
-# clue_id 保留合并（设计稿第十节）
-# ====================================================================
-
-
-def test_merge_clues_keeps_existing_ids():
-    old = [{"id": "clue_a", "gate": "门禁A", "truth": "真相A", "retired": False}]
-    merged = merge_clues(old, [{"id": "clue_b", "gate": "门禁B", "truth": "真相B"}])
-    assert [c["id"] for c in merged] == ["clue_a", "clue_b"]
-    assert merged[0]["gate"] == "门禁A"
-    assert merged[1]["retired"] is False  # 缺省补 retired
-
-
-def test_merge_clues_updates_fields_and_retires_explicitly():
-    old = [{"id": "clue_a", "gate": "旧门禁", "truth": "旧真相", "retired": False}]
-    merged = merge_clues(
-        old, [{"id": "clue_a", "gate": "新门禁", "truth": "", "retired": True}]
-    )
-    assert merged[0]["gate"] == "新门禁"
-    assert merged[0]["truth"] == "旧真相"  # 空值不清空既有真相
-    assert merged[0]["retired"] is True
-
-
-def test_merge_clues_missing_ids_are_kept():
-    old = [{"id": "clue_a"}, {"id": "clue_b"}]
-    merged = merge_clues(old, [])
-    assert [c["id"] for c in merged] == ["clue_a", "clue_b"]
-
-
-# ====================================================================
 # 首次建档
 # ====================================================================
 
@@ -183,9 +143,15 @@ async def test_orchestrate_scene_creates_note_and_switches_pointer(storage, worl
     note = storage.get_scene_note(world_id, "scene_0001")
     assert note["scene_name"] == "测试模组"
     assert note["base_note"].startswith("# 场景手记：玛丽家")
-    assert note["clues"][0]["id"] == "clue_closet_blood"
-    assert note["clues"][0]["retired"] is False
-    assert note["revealed_clues"] == []
+    assert note["arrival_snapshot"].startswith("建筑位于林缘尽头")
+    assert set(note) == {
+        "world_id",
+        "scene_key",
+        "scene_name",
+        "base_note",
+        "arrival_snapshot",
+        "updated_at_turn",
+    }
     assert note["updated_at_turn"] == 7
     assert len(fake.calls) == 1
 
@@ -274,7 +240,7 @@ async def test_revisit_status_quo_is_zero_llm(storage, world_id):
     """模组里没有该场景的变故锚点（定向检索为空）→ 零 LLM 复用旧手记与旧快照。"""
     storage.upsert_scene_note(
         world_id, SCENE_KEY, scene_name="玛丽家", base_note="旧底稿",
-        arrival_snapshot="双层木构旧宅，窗帘紧闭", clues=[],
+        arrival_snapshot="双层木构旧宅，窗帘紧闭",
     )
     fake = FakeLLM(responses={TIER: _build_payload()})
     result = await orchestrate_scene(
@@ -297,7 +263,7 @@ async def test_revisit_unscoped_module_is_zero_llm_status_quo(storage, world_id)
     """
     storage.upsert_scene_note(
         world_id, SCENE_KEY, scene_name="测试模组", base_note="旧底稿",
-        arrival_snapshot="旧的入口快照", clues=[],
+        arrival_snapshot="旧的入口快照",
     )
     fake = FakeLLM(responses={TIER: _precheck_payload()})  # 若被调用则必判 true
     result = await orchestrate_scene(
@@ -318,14 +284,12 @@ def test_precheck_prompt_is_strict_about_branches():
     assert "needs_update 必须为 false" in text or "必须为 false" in text
 
 
-async def test_revisit_mutation_revises_and_keeps_revealed(storage, world_id, _tmp_modules):
-    """模组命中变故锚点 → 判定状态突变：增量修订底稿、追加线索，解锁记录严格保留。"""
+async def test_revisit_mutation_revises_note(storage, world_id, _tmp_modules):
+    """模组命中变故锚点 → 判定状态突变：增量修订底稿与入口快照。"""
     _two_section_module(_tmp_modules)
     storage.upsert_scene_note(
         world_id, SCENE_KEY, scene_name="测试模组", base_note="旧底稿",
         arrival_snapshot="旧的入口快照",
-        clues=[{"id": "clue_closet_blood", "gate": "搜查衣柜内部", "truth": "血衣", "retired": False}],
-        revealed_clues=["clue_closet_blood"],
     )
     fake = FakeLLM(responses={TIER: _precheck_payload()})
     result = await orchestrate_scene(
@@ -334,11 +298,21 @@ async def test_revisit_mutation_revises_and_keeps_revealed(storage, world_id, _t
     assert result.needs_update is True
     assert result.arrival_snapshot.startswith("原本紧闭的大门")
     assert len(fake.calls) == 1
+    prompt = fake.calls[0]["messages"][1]["content"]
+    assert "【既有线索门禁】" not in prompt
+    assert "【已解锁线索】" not in prompt
 
     note = storage.get_scene_note(world_id, SCENE_KEY)
     assert note["base_note"].startswith("# 场景手记：玛丽家\n### 1. 场景风貌与公开陈设\n- 玛丽倒在")
-    assert [c["id"] for c in note["clues"]] == ["clue_closet_blood", "clue_cigarette"]
-    assert note["revealed_clues"] == ["clue_closet_blood"]  # 解锁记录零丢失
+    assert note["arrival_snapshot"].startswith("原本紧闭的大门")
+    assert set(note) == {
+        "world_id",
+        "scene_key",
+        "scene_name",
+        "base_note",
+        "arrival_snapshot",
+        "updated_at_turn",
+    }
     assert storage.get_active_scene_key(world_id) == SCENE_KEY
 
 

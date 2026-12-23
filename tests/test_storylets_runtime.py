@@ -203,7 +203,6 @@ def test_assemble_injects_matched_storylets_in_l4_only(storage, world_id):
         "scene_0001",
         scene_name="玛丽家",
         base_note="双层木构旧宅，窗帘紧闭。",
-        clues=[],
         arrival_snapshot="旧宅",
     )
     storage.set_active_scene_key(world_id, "scene_0001")

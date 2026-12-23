@@ -39,7 +39,6 @@ def _scene_build_json(scene_name: str) -> str:
             "scene_name": scene_name,
             "arrival_snapshot": "事务所所在的街角雨后泛着水光",
             "base_note": "# 场景手记：事务所\n### 1. 场景风貌与公开陈设\n- 环境基调：雨后的潮气",
-            "clues": [],
         },
         ensure_ascii=False,
     )

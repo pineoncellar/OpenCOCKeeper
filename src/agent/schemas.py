@@ -180,24 +180,6 @@ def _switch_scene_schema() -> Dict[str, Any]:
     }
 
 
-def _reveal_clue_schema() -> Dict[str, Any]:
-    """reveal_clue 的 parameters：模型填门禁清单内的线索 id，可选指定场景。"""
-    return {
-        "type": "object",
-        "properties": {
-            "clue_id": {
-                "type": "string",
-                "description": get_prompt("params.reveal_clue.clue_id"),
-            },
-            "scene_key": {
-                "type": "string",
-                "description": get_prompt("params.reveal_clue.scene_key"),
-            },
-        },
-        "required": ["clue_id"],
-    }
-
-
 def _query_archivist_schema() -> Dict[str, Any]:
     """query_archivist 的 parameters：模型只填单步速查问题。"""
     return {
@@ -228,7 +210,6 @@ def build_tool_schemas() -> List[Dict[str, Any]]:
         _function("search_rule", _search_rule_schema()),
         _function("start_combat", _start_combat_schema()),
         _function("switch_scene", _switch_scene_schema()),
-        _function("reveal_clue", _reveal_clue_schema()),
         _function("query_archivist", _query_archivist_schema()),
     ]
 

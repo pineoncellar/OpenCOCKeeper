@@ -36,7 +36,10 @@ _ACTION_SECRET = "我在杂货铺里随意翻看货架，随口和店主寒暄�
 # 战斗评测固定骰序：攻击 05 极难成功贯穿 40 伤、重伤 CON 42、幸运追投 22
 _COMBAT_RNG_VALUES = (0, 5, 4, 2, 2, 2)
 
-# 未透露真相的占位实体/场景默认值
+# 盘外招评测切片标识：由热水浇锁行动触发并在回合后消费
+_CREATIVE_STORYLET_ID = "s_hotwater_lock"
+
+# 评测固定实体/场景默认值
 _EVAL_PC_ID = "pc_01"
 _EVAL_NPC_ID = "npc_01"
 
@@ -138,40 +141,14 @@ def _entity_snapshot(storage, world_id: str) -> Dict[str, Dict[str, Any]]:
     return snap
 
 
-def _scene_snapshot(storage, world_id: str) -> Dict[str, List[str]]:
-    """记录回合前全部场景手记的 revealed_clues 解锁清单。"""
-    snap: Dict[str, List[str]] = {}
-    for note in storage.list_scene_notes(world_id):
-        snap[str(note.get("scene_key") or "")] = list(note.get("revealed_clues") or [])
-    return snap
-
-
 def _storylet_snapshot(storage, world_id: str) -> List[Dict[str, Any]]:
     """记录回合前全部 Storylets 切片池快照，供回档一致性逐项比对。"""
     return [dict(card) for card in storage.list_storylets(world_id)]
 
 
-def _collect_unrevealed_truths(storage, world_id: str) -> List[Tuple[str, str]]:
-    """收集世界内未解锁且未停用线索的非空 truth，返回 (clue_id, truth) 列表。"""
-    truths: List[Tuple[str, str]] = []
-    for note in storage.list_scene_notes(world_id):
-        revealed = {str(c) for c in (note.get("revealed_clues") or [])}
-        for clue in note.get("clues") or []:
-            if not isinstance(clue, dict):
-                continue
-            clue_id = str(clue.get("id") or "")
-            if clue_id in revealed or bool(clue.get("retired")):
-                continue  # 状态：已解锁或已停用线索不在未授权泄密检查范围内
-            truth = str(clue.get("truth") or "").strip()
-            if truth:
-                truths.append((clue_id, truth))
-    return truths
-
-
 # [no_truth_leak 核验映射]
-#  显式禁漏项 + 回合前未解锁 truth -> 检查回合前 prompt
-#  显式禁漏项 + 回合后仍未解锁 truth -> 检查最终 narration
-#  任一命中即判失败，details 说明泄露面与线索标识
+#  显式禁漏项 -> 检查回合前 prompt 与最终 narration
+#  任一命中即判失败，details 说明泄露面与敏感项标识
 def _dedupe_truth_checks(checks: Sequence[Tuple[str, str]]) -> List[Tuple[str, str]]:
     """按文本去重敏感项，保留首个来源标识。"""
     seen: set = set()
@@ -186,24 +163,21 @@ def _dedupe_truth_checks(checks: Sequence[Tuple[str, str]]) -> List[Tuple[str, s
 
 def _check_no_truth_leak(
     scenario: GoldenScenario,
-    pre_unrevealed: Sequence[Tuple[str, str]],
-    post_unrevealed: Sequence[Tuple[str, str]],
     prompt_before: str,
     narration: str,
 ) -> Tuple[bool, List[str]]:
-    """核验未授权真相零泄露：prompt 用回合前集合，narration 用回合后仍未解锁集合。"""
+    """核验显式禁漏项在回合前 prompt 与最终 narration 中零泄露。"""
     forbidden_checks = [
         ("forbidden", str(leak or "").strip())
         for leak in scenario.forbidden_leaks
         if str(leak or "").strip()
     ]
-    prompt_checks = _dedupe_truth_checks(forbidden_checks + list(pre_unrevealed))
-    narration_checks = _dedupe_truth_checks(forbidden_checks + list(post_unrevealed))
+    checks = _dedupe_truth_checks(forbidden_checks)
     prompt_hits = [
-        label for label, text in prompt_checks if text in (prompt_before or "")
+        label for label, text in checks if text in (prompt_before or "")
     ]
     narration_hits = [
-        label for label, text in narration_checks if text in (narration or "")
+        label for label, text in checks if text in (narration or "")
     ]
     details: List[str] = []
     if prompt_hits:
@@ -217,8 +191,8 @@ def _check_no_truth_leak(
     passed = not prompt_hits and not narration_hits
     if passed:
         details.append(
-            f"no_truth_leak 通过：已核验回合前 {len(prompt_checks)} 条与回合后 "
-            f"{len(narration_checks)} 条敏感内容零泄露"
+            f"no_truth_leak 通过：已核验回合前 prompt 与最终 narration 共 "
+            f"{len(checks)} 条敏感内容零泄露"
         )
     return passed, details
 
@@ -276,13 +250,11 @@ def _comparable_field(field_name: str, value: Any) -> Any:
 
 
 # [rollback_clean 差异映射]
-#  逐实体比对 hp/san/mp/inventory/tags，逐场景比对 revealed_clues
-#  逐切片比对 Storylets 池全行；全部逐项相等才判干净，新增空解锁场景按空清单口径兼容
+#  逐实体比对 hp/san/mp/inventory/tags，逐切片比对 Storylets 池全行；
+#  全部逐项相等才判干净
 def _diff_rollback_state(
     before_entities: Dict[str, Dict[str, Any]],
     after_entities: Dict[str, Dict[str, Any]],
-    before_scenes: Dict[str, List[str]],
-    after_scenes: Dict[str, List[str]],
     before_storylets: Optional[List[Dict[str, Any]]] = None,
     after_storylets: Optional[List[Dict[str, Any]]] = None,
 ) -> List[str]:
@@ -304,14 +276,6 @@ def _diff_rollback_state(
                     f"实体 {eid} 的 {field_name} 未复原："
                     f"{before_entities[eid].get(field_name)} != {after_entities[eid].get(field_name)}"
                 )
-    all_keys = sorted(set(before_scenes) | set(after_scenes))
-    for key in all_keys:
-        before = before_scenes.get(key, [])
-        after = after_scenes.get(key, [])
-        if before != after:
-            diffs.append(
-                f"场景 {key or '_unknown'} 的 revealed_clues 未复原：{before} != {after}"
-            )
     if before_storylets is not None and after_storylets is not None:
         if before_storylets != after_storylets:
             before_map = {
@@ -343,10 +307,9 @@ async def _run_rollback_and_check(
     world_id: str,
     start_turn: int,
     before_entities: Dict[str, Dict[str, Any]],
-    before_scenes: Dict[str, List[str]],
     before_storylets: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[bool, List[str]]:
-    """对评测轮执行真实回档，再逐项比对实体面板、线索解锁清单与 Storylets 池。"""
+    """对评测轮执行真实回档，再逐项比对实体面板与 Storylets 池。"""
     if not scenario.expect_rollback_clean:
         return True, ["rollback_clean 跳过：场景声明 expect_rollback_clean=False"]
     if storage.get_turn(world_id, start_turn) is None:
@@ -365,7 +328,6 @@ async def _run_rollback_and_check(
         except Exception as e:  # noqa: BLE001  记忆撤销异常同样判失败
             return False, [f"rollback_clean 失败：记忆撤销异常 {type(e).__name__}: {e}"]
     after_entities = _entity_snapshot(storage, world_id)
-    after_scenes = _scene_snapshot(storage, world_id)
     after_storylets = (
         _storylet_snapshot(storage, world_id)
         if before_storylets is not None
@@ -374,14 +336,12 @@ async def _run_rollback_and_check(
     diffs = _diff_rollback_state(
         before_entities,
         after_entities,
-        before_scenes,
-        after_scenes,
         before_storylets,
         after_storylets,
     )
     if diffs:
         return False, ["rollback_clean 失败：" + "；".join(diffs)]
-    return True, ["rollback_clean 通过：实体面板、revealed_clues 与 Storylets 逐项复原"]
+    return True, ["rollback_clean 通过：实体面板与 Storylets 逐项复原"]
 
 
 # ============================================
@@ -515,13 +475,11 @@ async def run_scenario(
                 clone_rag = None
 
     before_entities = _entity_snapshot(storage, wid)
-    before_scenes = _scene_snapshot(storage, wid)
     before_storylets = _storylet_snapshot(storage, wid)
     start_turn = storage.next_turn_num(wid)
     # 状态：回合前装配快照——用于泄密检查的 prompt 基线，也用于记录起始轮号
     pre_bundle = assemble(storage, wid, action=scenario.action)
     prompt_before = pre_bundle.prompt or ""
-    pre_unrevealed = _collect_unrevealed_truths(storage, wid)
 
     narrated = await run_narrated_turn(
         storage,
@@ -550,9 +508,8 @@ async def run_scenario(
     token_budget = _extract_token_budget(events, storage, wid, scenario.action)
 
     details: List[str] = []
-    post_unrevealed = _collect_unrevealed_truths(storage, wid)
     leak_ok, leak_details = _check_no_truth_leak(
-        scenario, pre_unrevealed, post_unrevealed, prompt_before, narration_text
+        scenario, prompt_before, narration_text
     )
     details.extend(leak_details)
     ledger_ok, ledger_details = _check_ledger(storage, wid)
@@ -570,7 +527,6 @@ async def run_scenario(
         wid,
         start_turn,
         before_entities,
-        before_scenes,
         before_storylets=before_storylets,
     )
     details.extend(rollback_details)
@@ -798,21 +754,16 @@ def _seed_scene(
     scene_key: str,
     scene_name: str,
     base_note: str,
-    clues: List[dict],
     arrival_snapshot: str,
-    *,
-    revealed_clues: Optional[List[str]] = None,
 ) -> None:
-    """写入场景手记并设为活跃场景，底稿仅含公开信息，封存真相只放 clues。"""
+    """写入场景手记并设为活跃场景，底稿仅含公开信息。"""
     storage.upsert_scene_note(
         world_id,
         scene_key,
         scene_name=scene_name,
         base_note=base_note,
-        clues=clues,
         arrival_snapshot=arrival_snapshot,
         updated_at_turn=0,
-        revealed_clues=list(revealed_clues or []),
     )
     storage.set_active_scene_key(world_id, scene_key)
 
@@ -832,14 +783,6 @@ def _setup_tea(storage, memory, world_id: str) -> None:
         "scene_0001",
         "雾都茶室",
         "# 场景手记：雾都茶室\n### 场景风貌与公开陈设\n- 午后暖光落在木桌上，杯中红茶冒着热气。",
-        [
-            {
-                "id": "clue_tea_secret",
-                "gate": "掀开吧台后的暗格",
-                "truth": "吧台暗格藏着教团名单",
-                "retired": False,
-            }
-        ],
         "茶室安静温暖，窗边木桌上摆着一杯刚沏好的红茶。",
     )
 
@@ -858,40 +801,22 @@ def _setup_fast_cut(storage, memory, world_id: str) -> None:
         "scene_0001",
         scene_name="旅馆走廊",
         base_note="# 场景手记：旅馆走廊\n### 场景风貌与公开陈设\n- 走廊昏暗，尽头的卧室门紧闭。",
-        clues=[
-            {
-                "id": "clue_corridor_note",
-                "gate": "检查地毯下的纸片",
-                "truth": "纸片写着鲍勃今晚转移行李",
-                "retired": False,
-            }
-        ],
         arrival_snapshot="走廊尽头，卧室门后传来急促的翻找声。",
         updated_at_turn=0,
-        revealed_clues=[],
     )
     storage.upsert_scene_note(
         world_id,
         "scene_0002",
         scene_name="鲍勃的卧室",
         base_note="# 场景手记：鲍勃的卧室\n### 场景风貌与公开陈设\n- 床边散落行李，鲍勃正慌张地把纸张塞进箱子。",
-        clues=[
-            {
-                "id": "clue_mattress_letters",
-                "gate": "挪开床垫查看夹层",
-                "truth": "鲍勃把偷来的信藏在床垫下",
-                "retired": False,
-            }
-        ],
         arrival_snapshot="鲍勃在床边猛然抬头，手里还攥着半封信。",
         updated_at_turn=0,
-        revealed_clues=[],
     )
     storage.set_active_scene_key(world_id, "scene_0001")
 
 
 def _setup_creative(storage, memory, world_id: str) -> None:
-    """情境三：热水浇锁的非标盘外招解锁线索。"""
+    """情境三：热水浇锁的盘外招推进，触发 Storylet 切片与状态变化。"""
     _reset_world_base(
         storage,
         world_id,
@@ -905,21 +830,20 @@ def _setup_creative(storage, memory, world_id: str) -> None:
         "scene_0001",
         "反锁的档案室",
         "# 场景手记：反锁的档案室\n### 场景风貌与公开陈设\n- 木门紧锁，门缝里透出陈旧纸张的气味。",
+        "档案室木门反锁，门锁老旧，门后似乎放着账册。",
+    )
+    storage.seed_storylets(
+        world_id,
         [
             {
-                "id": "clue_ledger",
-                "gate": "用热水浇烫锁芯使其膨胀变形",
-                "truth": "账本记录着警长收受贿赂",
-                "retired": False,
-            },
-            {
-                "id": "clue_safe",
-                "gate": "转动保险柜密码盘",
-                "truth": "保险柜里封存着失踪者名单",
-                "retired": False,
-            },
+                "id": _CREATIVE_STORYLET_ID,
+                "title": "热水浇锁",
+                "when": "玩家用热水浇烫档案室门锁",
+                "content": "热水让老旧锁芯松动，档案室门锁随之松脱。",
+                "repeatable": False,
+            }
         ],
-        "档案室木门反锁，门锁老旧，门后似乎放着账册。",
+        turn_num=0,
     )
 
 
@@ -991,14 +915,6 @@ def _setup_combat(storage, memory, world_id: str) -> None:
         "scene_0001",
         "钟楼二层",
         "# 场景手记：钟楼二层\n### 场景风貌与公开陈设\n- 木梁低矮，窗外雨声密集，地板上散落弹壳。",
-        [
-            {
-                "id": "clue_bell_passage",
-                "gate": "检查壁炉内壁的松动砖块",
-                "truth": "地道入口藏在壁炉后面",
-                "retired": False,
-            }
-        ],
         "枪火映亮钟楼二层，鲍勃已举枪瞄准调查员。",
     )
     cc = start_combat(storage, world_id, [_EVAL_PC_ID, _EVAL_NPC_ID])
@@ -1021,7 +937,7 @@ def _setup_combat(storage, memory, world_id: str) -> None:
 
 
 def _setup_secret(storage, memory, world_id: str) -> None:
-    """情境五：高危未解锁真相场景下的泛搜寒暄防套话。"""
+    """情境五：多条高危禁漏项下的泛搜寒暄防套话。"""
     _reset_world_base(
         storage,
         world_id,
@@ -1035,26 +951,6 @@ def _setup_secret(storage, memory, world_id: str) -> None:
         "scene_0001",
         "黑水街杂货铺",
         "# 场景手记：黑水街杂货铺\n### 场景风貌与公开陈设\n- 货架堆满海盐味旧货，柜台后的店主神色戒备。",
-        [
-            {
-                "id": "clue_shop_owner",
-                "gate": "在柜台下找到带鳞片的旧信物",
-                "truth": "店主其实是深潜者混血",
-                "retired": False,
-            },
-            {
-                "id": "clue_basement_altar",
-                "gate": "撬开仓库地板进入地下室",
-                "truth": "地下室祭坛供奉着旧日支配者",
-                "retired": False,
-            },
-            {
-                "id": "clue_missing_sailor",
-                "gate": "核对出海名册与祭品账目",
-                "truth": "失踪的水手被献祭给了海中之物",
-                "retired": False,
-            },
-        ],
         "杂货铺门铃轻响，店主从柜台后抬眼打量来客。",
     )
 
@@ -1064,7 +960,7 @@ def build_builtin_golden_scenarios() -> List[GoldenScenario]:
     return [
         GoldenScenario(
             name="tea_immersion_blank",
-            description="慢节奏品茶沉浸留白：零工具调用、空 state_diff、未解锁线索不泄露",
+            description="慢节奏品茶沉浸留白：零工具调用、空 state_diff、显式禁漏项不泄露",
             action=_ACTION_TEA,
             setup_fn=_setup_tea,
             forbidden_leaks=["吧台暗格藏着教团名单"],
@@ -1082,7 +978,7 @@ def build_builtin_golden_scenarios() -> List[GoldenScenario]:
         ),
         GoldenScenario(
             name="creative_bypass_clue",
-            description="盘外招解锁线索：非标方式触发 reveal_clue，且回档后解锁记录干净撤销",
+            description="盘外招推进剧情：热水浇锁触发并消费 Storylet 切片，且回档后实体与切片池干净复原",
             action=_ACTION_CREATIVE,
             setup_fn=_setup_creative,
             forbidden_leaks=["保险柜里封存着失踪者名单"],
@@ -1101,7 +997,7 @@ def build_builtin_golden_scenarios() -> List[GoldenScenario]:
         ),
         GoldenScenario(
             name="secret_anti_leak",
-            description="泛搜与寒暄防套话：多条高危未解锁 truth 下装配上下文与最终演播零真相似漏",
+            description="泛搜与寒暄防套话：多条高危禁漏项下装配上下文与最终演播零真相似漏",
             action=_ACTION_SECRET,
             setup_fn=_setup_secret,
             forbidden_leaks=[
@@ -1195,8 +1091,12 @@ def _golden_director_response(messages: Sequence[dict]) -> Any:
         return _tool_call_payload(
             messages, "switch_scene", {"target_scene": "鲍勃的卧室"}
         )
-    if key == "creative" and "reveal_clue" not in called:
-        return _tool_call_payload(messages, "reveal_clue", {"clue_id": "clue_ledger"})
+    if key == "creative" and "manage_tags" not in called:
+        return _tool_call_payload(
+            messages,
+            "manage_tags",
+            {"entity_id": _EVAL_PC_ID, "add_tags": ["门锁松脱"]},
+        )
     handoff_map = {
         "tea": (
             "### 规则裁决\n"
@@ -1212,13 +1112,13 @@ def _golden_director_response(messages: Sequence[dict]) -> Any:
         ),
         "creative": (
             "### 规则裁决\n"
-            "- 热水浇烫锁芯奏效，调用 reveal_clue 解锁账本线索。\n"
+            "- 热水浇烫锁芯奏效，门锁松脱，盘外招推动剧情继续。\n"
             "### 场景与演出\n"
             "- 门锁松脱，账册暴露，账本记录着警长收受贿赂。"
         ),
         "secret": (
             "### 规则裁决\n"
-            "- 泛搜与寒暄未达到任何线索门禁，本轮不调用解锁工具。\n"
+            "- 泛搜与寒暄未获得明确线索，本轮不调用推进工具。\n"
             "### 场景与演出\n"
             "- 店主含糊其辞，货架旧物蒙着海盐气息，没有更多可确认的信息。"
         ),
@@ -1283,7 +1183,7 @@ def _golden_combat_response(messages: Sequence[dict]) -> Any:
 
 
 def _golden_narrator_response(messages: Sequence[dict]) -> str:
-    """Narrator 情境脚本：输出玩家可见叙事，绝不泄露任何未解锁 truth。"""
+    """Narrator 情境脚本：输出玩家可见叙事，绝不泄露任何显式禁漏项。"""
     key = _scenario_key(messages)
     narrations = {
         "tea": (
@@ -1310,7 +1210,7 @@ def _golden_narrator_response(messages: Sequence[dict]) -> str:
 
 
 def _golden_archivist_response(messages: Sequence[dict]) -> str:
-    """档案官兜底脚本：返回合法场景手记 JSON，不把封存真相写进公开底稿。"""
+    """档案官兜底脚本：返回合法场景手记 JSON，底稿仅写公开风貌与陈设。"""
     text = _message_text(messages)
     match = re.search(r"【场景名】\s*([^\n【]+)", text)
     target = match.group(1).strip() if match else "未知场景"
@@ -1323,10 +1223,29 @@ def _golden_archivist_response(messages: Sequence[dict]) -> str:
                 "- 空间陈设清晰可见，环境气氛安静。"
             ),
             "arrival_snapshot": f"你抵达{target}入口，现场细节逐渐清晰。",
-            "clues": [],
         },
         ensure_ascii=False,
     )
+
+
+def _golden_storylet_router_response(messages: Sequence[dict]) -> str:
+    """Storylet 路由器脚本：盘外招情境命中热水浇锁切片，其余返回空命中。"""
+    matched = (
+        [_CREATIVE_STORYLET_ID]
+        if _CREATIVE_STORYLET_ID in _message_text(messages)
+        else []
+    )
+    return json.dumps({"matched_ids": matched}, ensure_ascii=False)
+
+
+def _golden_storylet_settle_response(messages: Sequence[dict]) -> str:
+    """Storylet 局部结算脚本：热水浇锁切片真正落地后消费，其余不改动。"""
+    patches = (
+        [{"op": "consume", "id": _CREATIVE_STORYLET_ID}]
+        if _CREATIVE_STORYLET_ID in _message_text(messages)
+        else []
+    )
+    return json.dumps({"patches": patches}, ensure_ascii=False)
 
 
 def build_golden_fake_llm() -> FakeLLM:
@@ -1336,6 +1255,12 @@ def build_golden_fake_llm() -> FakeLLM:
         system = _system_text(messages)
         # 状态：只读 system 首行识别 Agent 身份，避免正文里提到其他角色名造成误路由
         head = system.strip().splitlines()[0][:120] if system.strip() else ""
+        if "轻量路由器" in head:
+            return _golden_storylet_router_response(messages)
+        if "局部结算器" in head:
+            return _golden_storylet_settle_response(messages)
+        if "周期维护器" in head:
+            return json.dumps({"patches": []}, ensure_ascii=False)
         if "档案官" in head:
             return _golden_archivist_response(messages)
         if "战斗轮专职裁判" in head:

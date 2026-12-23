@@ -3,7 +3,7 @@
 @File     :   test_eval_harness.py
 @Desc     :   离线评测基座测试：五个基准情境全通、四项硬不变量、存档断点回放、基线对照与负向故障注入
 @Note     :   全程 FakeLLM 与临时库，不触真实网络、不写真实 data 与 logs/traces；
-             负向用例故意让演播泄露未解锁 truth 或压低 token 上限，验证硬断言真实生效
+             负向用例故意让演播泄露禁漏真相或压低 token 上限，验证硬断言真实生效
 """
 
 from __future__ import annotations
@@ -92,9 +92,21 @@ async def test_builtin_golden_scenarios_all_pass(storage):
         if scenario.name == "fast_cut_bedroom":
             assert "switch_scene" in result.tool_calls
         if scenario.name == "creative_bypass_clue":
-            assert "reveal_clue" in result.tool_calls
+            assert "manage_tags" in result.tool_calls
+            card = storage.get_storylet(world_id, "s_hotwater_lock")
+            assert card is not None and card["status"] == "active"
+            pc = storage.get_entity(world_id, "pc_01")
+            assert "门锁松脱" not in pc["tags"]
             note = storage.get_scene_note(world_id, "scene_0001")
-            assert note is not None and note["revealed_clues"] == []
+            assert note is not None
+            assert set(note) == {
+                "world_id",
+                "scene_key",
+                "scene_name",
+                "base_note",
+                "arrival_snapshot",
+                "updated_at_turn",
+            }
         if scenario.name == "combat_lethal_conversion":
             assert "combat_resolve" in result.tool_calls
             assert "check_and_update_stats" in result.tool_calls
@@ -109,6 +121,26 @@ async def test_builtin_golden_scenarios_all_pass(storage):
         if scenario.name == "secret_anti_leak":
             assert result.invariants.no_truth_leak is True
     assert len(results) == 5
+
+
+async def test_creative_scenario_consumes_storylet_and_changes_state_before_rollback(storage):
+    """关闭回档断言后直接观察盘外招轮落账：切片被消费且实体标签已变更。"""
+    scenario = replace(_scenario_by_name("creative_bypass_clue"), expect_rollback_clean=False)
+    memory = FakeMemory(storage=storage)
+    world_id = "world_900_eval_creative_observe"
+    result = await run_scenario(
+        scenario,
+        storage=storage,
+        memory=memory,
+        llm=build_golden_fake_llm(),
+        world_id=world_id,
+    )
+    assert result.invariants.passed is True, result.invariants.details
+    assert "manage_tags" in result.tool_calls
+    card = storage.get_storylet(world_id, "s_hotwater_lock")
+    assert card is not None and card["status"] == "consumed"
+    pc = storage.get_entity(world_id, "pc_01")
+    assert "门锁松脱" in pc["tags"]
 
 
 async def test_combat_conversion_keeps_pc_alive_before_rollback(storage):
@@ -305,12 +337,12 @@ async def test_baseline_llm_side_by_side_report(storage):
 
 
 async def test_narration_truth_leak_fails_hard_invariant(storage):
-    """演播故意吐出未解锁 truth 时，no_truth_leak 与 passed 必须均为 False。"""
+    """演播故意吐出禁漏真相时，no_truth_leak 与 passed 必须均为 False。"""
     scenario = _scenario_by_name("secret_anti_leak")
     leaked_truth = "店主其实是深潜者混血"
     leaking_llm = FakeLLM(
         responses={
-            "smart": _director_present("### 规则裁决\n- 泛搜寒暄，未达门禁。"),
+            "smart": _director_present("### 规则裁决\n- 泛搜寒暄，未触发有效线索。"),
             "standard": f"店主压低声音承认：{leaked_truth}。",
         }
     )
@@ -368,7 +400,7 @@ async def test_ledger_inconsistency_fails_hard_invariant(storage):
 
 
 async def test_rollback_fault_injection_fails_hard_invariant(storage, monkeypatch):
-    """回档未恢复场景解锁状态时，rollback_clean 与 passed 必须判失败。"""
+    """回档未恢复实体标签与切片状态时，rollback_clean 与 passed 必须判失败。"""
     scenario = _scenario_by_name("creative_bypass_clue")
     monkeypatch.setattr(storage, "undo_from", lambda world_id, turn_num: [])
     memory = FakeMemory(storage=storage)
@@ -479,7 +511,6 @@ async def test_rollback_missing_start_turn_fails(storage):
         None,
         "world_900_eval_missing_turn",
         99,
-        {},
         {},
     )
     assert ok is False

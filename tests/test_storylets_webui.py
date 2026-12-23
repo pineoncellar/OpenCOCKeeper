@@ -232,7 +232,6 @@ async def test_eval_harness_rollback_restores_storylets(storage, world_id):
         world_id,
         1,
         {},
-        {},
         before_storylets=before_storylets,
     )
     assert ok is True, details
@@ -280,7 +279,6 @@ async def test_eval_harness_rollback_detects_storylet_residual(
         None,
         world_id,
         1,
-        {},
         {},
         before_storylets=before_storylets,
     )

@@ -193,36 +193,12 @@ def _render_flags(game_phase: str, flags: Dict[str, Any]) -> str:
     return "\n".join(lines) or "（暂无）"
 
 
-def _render_clue_gates(note: Dict[str, Any]) -> str:
-    """线索门禁渲染：已解锁附 truth 摘要，未解锁只给门禁条件。
-
-    红线：未解锁条目绝不注入 truth——否则等于每轮向模型投喂未揭露真相，泄露诱导依旧存在。
-    """
-    clues = [
-        c for c in (note.get("clues") or []) if isinstance(c, dict) and c.get("id")
-    ]
-    revealed = set(note.get("revealed_clues") or [])
-    lines: List[str] = []
-    for clue in clues:
-        clue_id = str(clue["id"])
-        if clue_id in revealed:
-            truth = str(clue.get("truth") or "").strip()
-            suffix = f"：{truth}" if truth else ""
-            lines.append(f"- [已解锁] {clue_id}{suffix} —— 可自由引用")
-        elif clue.get("retired"):
-            continue  # 状态：已停用且未解锁的线索一律不暴露
-        else:
-            gate = str(clue.get("gate") or "（未标注门禁）").strip()
-            lines.append(f"- [未解锁｜门禁：{gate}] {clue_id} —— 满足门禁后调用 reveal_clue 解锁")
-    return "\n".join(lines) or "（本场景暂无门禁线索）"
-
-
 def _render_scene(
     storage, world_id: str, active_scene_key: str
 ) -> tuple[str, str, str, bool]:
-    """【场景手记】+【线索门禁】渲染；无活跃场景或手记缺失时给占位（不阻断回合）。
+    """【场景手记】渲染；无活跃场景或手记缺失时给占位（不阻断回合）。
 
-    底稿（base_note）原样透传，程序**不解析**其 Markdown；门禁另起一段由程序拼装。
+    底稿（base_note）原样透传，程序不解析其 Markdown。
     返回 (文本块, scene_key, scene_name, 是否真实手记)。
     """
     if not active_scene_key:
@@ -236,9 +212,6 @@ def _render_scene(
         [
             f"【场景手记：{name}】",
             str(note.get("base_note") or "").strip() or "（底稿为空）",
-            "",
-            "【线索门禁】（程序按 clues + revealed_clues 拼装，未解锁只给门禁条件）",
-            _render_clue_gates(note),
         ]
     )
     return block, active_scene_key, name, True

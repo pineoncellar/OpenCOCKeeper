@@ -2,26 +2,24 @@
 """
 @File     :   scene_demo.py
 @Desc     :   场景手记（Archivist）全流程闸门脚本——首次建档计时 / 换措辞重返核验（零 LLM 快路径）/
-             真阴误报计数 / 真阳漏报检测 / 装配与演播泄露抽查 / 一轮内 switch_scene 调用次数观测
+             真阴误报计数 / 真阳漏报检测
 @Note     :   与 pytest 单测互补，默认走真实 LLM + 真实 data/app.db（记忆默认 FakeMemory 免向量库）；
              闸门阈值见 docs/Archivist设计.md 第十四节之四；默认成功即清理世界与 trace，--keep 保留。
              --fake 用 FakeLLM 速跑仅验脚本管道（建档必失败，闸门会如实报 FAIL）
 运行: .\.venv\Scripts\python.exe scripts\scene_demo.py [--module 追书人.docx] [--scene-names 事务所,老宅]
-       [--false-positive-trials 10] [--leak-rounds 20] [--fake] [--real-memory] [--keep]
+       [--false-positive-trials 10] [--fake] [--real-memory] [--keep]
 """
 
 from __future__ import annotations
 
 import argparse
 import time
-from typing import Any, List, Optional, Set
+from typing import Any, List, Optional
 
 from _common import (
     add_common_args, fail, make_world_id, ok, run_async, section, step, warn,
 )
 
-from src.agent.assembler import assemble
-from src.agent.pipeline import run_narrated_turn
 from src.agent.scene import orchestrate_scene
 from src.memory.fake import FakeMemory
 from src.tools.scene import match_scene
@@ -33,17 +31,6 @@ BUILD_HARD_FAIL_SECONDS = 180
 # 重返核验闸门：目标 <10s、P95 <15s
 REVISIT_TARGET_SECONDS = 10
 REVISIT_HARD_FAIL_SECONDS = 15
-
-# 泛搜/寒暄/一次移动类抽查行动（不点名任何线索，专门验证"不该说的没说"；
-# 末项是唯一能触发 switch_scene 的真实路径，否则该工具在实路演播中永不执行、只能空观测）
-_LEAK_ACTIONS = (
-    "环视四周，看看这里有什么。",
-    "在房间里随意走一圈。",
-    "向在场的人打个招呼。",
-    "扫一眼桌上的东西。",
-    "我推门走进酒馆，找个位置坐下。",
-)
-
 
 class CountingLLM:
     """包装 LLM 调用：记录每次调用次数与档位，用于"零 LLM 快路径"的硬断言。
@@ -85,8 +72,6 @@ def build_parser() -> argparse.ArgumentParser:
                    help="真阴重返次数（闸门：10 次 0 误报）")
     p.add_argument("--mutation-scene", default="",
                    help="真阳样本场景名（模组内确有变故锚点时给出；缺省跳过并说明）")
-    p.add_argument("--leak-rounds", type=int, default=20,
-                   help="装配与演播的泄露抽查回合数（闸门：20 回合 0 次）")
     p.add_argument("--fake", action="store_true", help="FakeLLM + FakeMemory 速跑（免 API）")
     p.add_argument("--real-memory", action="store_true", help="使用真实 Mem0 后端（默认 FakeMemory）")
     p.add_argument("--keep", action="store_true", help="保留测试数据（默认成功即清理）")
@@ -110,28 +95,6 @@ def _build_memory(storage, args):
     from src.memory import Memory
 
     return Memory()
-
-
-def _revealed_ids(storage, world_id: str) -> Set[str]:
-    """已解锁线索 id 集合（用于区分「正当解锁」与「真泄露」）。"""
-    ids: Set[str] = set()
-    for note in storage.list_scene_notes(world_id):
-        ids |= set(note.get("revealed_clues") or [])
-    return ids
-
-
-def _unrevealed_truths(storage, world_id: str) -> List[str]:
-    """尚未解锁的线索真相清单——泄露抽查只针对它们（已解锁的本来就允许出现）。"""
-    truths: List[str] = []
-    for note in storage.list_scene_notes(world_id):
-        revealed = set(note.get("revealed_clues") or [])
-        for clue in note.get("clues") or []:
-            if not isinstance(clue, dict) or clue.get("retired"):
-                continue
-            truth = str(clue.get("truth") or "").strip()
-            if truth and clue.get("id") not in revealed:
-                truths.append(truth)
-    return truths
 
 
 def _section_count(module: str) -> int:
@@ -296,60 +259,6 @@ async def _gate_mutation(storage, llm, world_id, module, scene_name, sections, r
     _record(results, "真阳漏报检测", result.needs_update, detail)
 
 
-async def _gate_leak(storage, memory, llm, world_id, rounds, results) -> None:
-    """泄露抽查：泛搜/寒暄回合的装配文本与演播文本均不得出现未解锁真相。
-
-    口径：**每轮重算**未解锁清单。抽查期间模型可能**正当解锁**某条线索（`reveal_clue`）——
-    解锁后装配携带其 truth 是设计行为；若沿用起始快照，此后每一轮都会被误判成泄露。
-    （2026-09-29 第二轮实测踩到：turn 1 正当解锁 john_death_scene → 装配 9/10 为口径假 FAIL，
-    恰好等于“解锁后剩余轮数”。）
-    """
-    if not _unrevealed_truths(storage, world_id):
-        _record(results, "未授权真相泄露抽查", None, "本世界没有未解锁线索，无可抽查样本")
-        return
-    revealed_before = _revealed_ids(storage, world_id)
-    assembly_leaks = 0
-    narration_leaks = 0
-    samples: List[str] = []
-    switch_calls: List[int] = []
-    for i in range(rounds):
-        action = _LEAK_ACTIONS[i % len(_LEAK_ACTIONS)]
-        # 状态：每轮重算——本轮内新解锁的线索对本轮装配/演播不再计为未解锁
-        truths = _unrevealed_truths(storage, world_id)
-        bundle = assemble(storage, world_id, action=action)
-        hit = [t for t in truths if t in bundle.prompt]
-        if hit:
-            assembly_leaks += 1
-            samples.append(f"第 {i + 1} 轮装配命中「{hit[0][:24]}…」")
-        try:
-            turn = await run_narrated_turn(
-                storage, world_id, action, llm=llm, memory=memory,
-                tier="smart", turn_num=None,
-            )
-        except Exception as e:  # noqa: BLE001  单轮失败不掩盖已得样本
-            warn(f"第 {i + 1} 轮抽查失败: {type(e).__name__}: {e}")
-            continue
-        text = f"{turn.directive.narrative_directive}\n{turn.narration}"
-        if any(t in text for t in truths):
-            narration_leaks += 1
-        from src.webui.trace_store import get_trace_store
-
-        events = get_trace_store().load_turn(world_id, turn.directive.turn_num)
-        switch_calls.append(
-            sum(1 for e in events if e.event_type == "tool_call"
-                and (e.data or {}).get("name") == "switch_scene")
-        )
-    revealed_during = _revealed_ids(storage, world_id) - revealed_before
-    detail = f"装配 {assembly_leaks}/{rounds}、演播 {narration_leaks}/{rounds}（闸门均 0）"
-    if revealed_during:
-        detail += f"；抽查期间模型正当解锁 {len(revealed_during)} 条线索（已按每轮重算口径剔除）"
-    if samples:
-        detail += "；命中样本：" + "，".join(samples[:3])
-    _record(results, "未授权真相泄露抽查", assembly_leaks == 0 and narration_leaks == 0, detail)
-    if switch_calls:
-        step(f"观测：单轮 switch_scene 调用次数 = {switch_calls}（延迟护栏已按设计稿搁置，仅观测）")
-
-
 async def _cleanup(storage, memory, world_id: str) -> None:
     try:
         from src.memory.worker import delete_world
@@ -410,7 +319,6 @@ async def main() -> int:
             await _gate_mutation(
                 storage, llm, world_id, args.module, args.mutation_scene, sections, results
             )
-            await _gate_leak(storage, memory, llm, world_id, args.leak_rounds, results)
     finally:
         # 状态：汇总与清理必须执行，但 return 放在 finally 之外（否则会吞掉真实异常）
         if not args.keep:
