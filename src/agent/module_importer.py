@@ -13,10 +13,10 @@ import json
 import os
 import shutil
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from src.core.config import get_settings
 from src.core.exceptions import (
@@ -42,7 +42,7 @@ _BLUEPRINT_DIR_NAME = ".blueprints"
 
 @dataclass
 class ModuleImportResult:
-    """模组导入产物：模组名 + 全局故事大纲 + 来源溯源元数据。"""
+    """模组导入产物：模组名 + 全局故事大纲 + Storylet 模板 + 来源溯源元数据。"""
 
     module_name: str
     macro_blueprint: str
@@ -50,6 +50,7 @@ class ModuleImportResult:
     generated_at: str
     char_count: int
     regenerated: bool = True
+    storylets: List[Dict[str, Any]] = field(default_factory=list)
 
 
 def _blueprint_path(module_name: str) -> Path:
@@ -118,6 +119,155 @@ def get_module_blueprint_text(module_name: str) -> str:
     if not data:
         return ""
     return str(data.get("macro_blueprint") or "").strip()
+
+
+def get_module_storylets(module_name: str) -> List[Dict[str, Any]]:
+    """零异常读取模组蓝图中的 Storylet 模板；文件缺失、损坏或缺键均返回空列表。"""
+    try:
+        path = _blueprint_path(module_name)
+        if not path.is_file():
+            return []
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001  只读查询对所有异常静默降级为空列表
+        return []
+    if not isinstance(data, dict):
+        return []
+    return _normalize_storylets(data.get("storylets"))
+
+
+# ============================================
+# Storylet 模板解析与提炼
+# ============================================
+
+
+def _coerce_storylet_list(raw: Any) -> Optional[List[Any]]:
+    """把 LLM 文本或归档值解析为原始列表；非数组或非法 JSON 返回 None。"""
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if text.startswith("```"):
+            lines = text.splitlines()
+            if lines and lines[0].strip().startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].strip() == "```":
+                lines = lines[:-1]
+            text = "\n".join(lines).strip()
+        try:
+            parsed = json.loads(text)
+        except (ValueError, TypeError):
+            # 状态：模型在数组外夹带说明时，仅尝试截取首尾方括号之间的 JSON 数组
+            start, end = text.find("["), text.rfind("]")
+            if start < 0 or end <= start:
+                return None
+            try:
+                parsed = json.loads(text[start : end + 1])
+            except (ValueError, TypeError):
+                return None
+        raw = parsed
+    if isinstance(raw, dict):
+        raw = raw.get("storylets")
+    return raw if isinstance(raw, list) else None
+
+
+def _normalize_storylets(raw: Any) -> List[Dict[str, Any]]:
+    """把 LLM 输出或归档值归一化为合法 Storylet 模板列表。
+
+    容忍 Markdown 代码块包裹与前后杂讯；只保留 id / when / content 均非空的条目，
+    按 id 去重并统一字段为 id / title / when / content / repeatable(bool)。
+    """
+    items = _coerce_storylet_list(raw)
+    if items is None:
+        return []
+    normalized: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        storylet_id = str(item.get("id") or "").strip()
+        when_cond = str(item.get("when") or item.get("when_cond") or "").strip()
+        content = str(item.get("content") or "").strip()
+        if not storylet_id or not when_cond or not content or storylet_id in seen:
+            continue
+        seen.add(storylet_id)
+        repeatable_raw = item.get("repeatable", False)
+        if isinstance(repeatable_raw, str):
+            repeatable = repeatable_raw.strip().lower() in {"1", "true", "yes", "on"}
+        else:
+            repeatable = bool(repeatable_raw)
+        normalized.append(
+            {
+                "id": storylet_id,
+                "title": str(item.get("title") or "").strip(),
+                "when": when_cond,
+                "content": content,
+                "repeatable": repeatable,
+            }
+        )
+    return normalized
+
+
+async def _extract_storylets(
+    llm_callable: Any,
+    module_name: str,
+    macro_blueprint: str,
+    content: str,
+    *,
+    tier: Optional[str] = None,
+    temperature: Any = None,
+    strict: bool = False,
+) -> List[Dict[str, Any]]:
+    """调用同一 LLM 提炼初始 Storylet 模板；非 JSON 或调用失败时优雅降级为空列表。"""
+    if not tier:
+        tier = str(
+            get_settings().get("context.module_importer.llm_tier", "smart") or "smart"
+        )
+    calls = getattr(llm_callable, "calls", None)
+    if calls is None:
+        calls = getattr(getattr(llm_callable, "__self__", None), "calls", None)
+    call_mark = len(calls) if isinstance(calls, list) else None
+    try:
+        messages = [
+            {
+                "role": "system",
+                "content": get_prompt("module_importer.storylets_system"),
+            },
+            {
+                "role": "user",
+                "content": get_prompt(
+                    "module_importer.storylets_user",
+                    module_name=module_name,
+                    blueprint=macro_blueprint,
+                    content=content,
+                ),
+            },
+        ]
+        raw = await _call_importer_llm(
+            llm_callable, tier, messages, temperature, "Storylets 模板提炼"
+        )
+    except Exception as e:  # noqa: BLE001  模板提炼属增强项，失败不得阻断大纲导入
+        if call_mark is not None:
+            # 状态：未产出模板的探针调用不计入有效调用历史，保持旧导入路径调用计数不变
+            del calls[call_mark:]
+        if strict:
+            raise
+        logger.warning(
+            "模组 Storylets 模板提炼失败，已降级为空 module=%s: %s: %s",
+            module_name, type(e).__name__, e,
+        )
+        return []
+    parsed = _coerce_storylet_list(raw)
+    if parsed is None:
+        if call_mark is not None:
+            del calls[call_mark:]
+        if strict:
+            raise ModuleImportError("Storylets 模板提炼返回非合法 JSON 数组")
+        logger.warning(
+            "模组 Storylets 模板返回非合法 JSON 数组，已降级为空 module=%s",
+            module_name,
+        )
+        return []
+    return _normalize_storylets(parsed)
 
 
 # ============================================
@@ -289,6 +439,7 @@ async def import_module(
                 generated_at=str(cached.get("generated_at") or ""),
                 char_count=int(cached.get("char_count") or len(cached_text)),
                 regenerated=False,
+                storylets=_normalize_storylets(cached.get("storylets")),
             )
 
     try:
@@ -317,6 +468,7 @@ async def import_module(
 
     if len(text) <= max_input_chars:
         # 状态：常规模组整篇单次提炼
+        storylet_source = text
         user_prompt = get_prompt(
             "module_importer.user", module_name=module_name, content=text
         )
@@ -355,6 +507,8 @@ async def import_module(
             )
             summaries.append(summary)
         merged = "\n\n".join(summaries)
+        # 状态：Storylet 提炼改用分块浓缩汇总文本，避免超长全文超出上下文窗口
+        storylet_source = merged
         user_prompt = get_prompt(
             "module_importer.user", module_name=module_name, content=merged
         )
@@ -366,6 +520,16 @@ async def import_module(
             llm_callable, tier_name, messages, temperature, "汇总提炼"
         )
 
+    # 状态：大纲已产出后提炼初始 Storylet 模板；非 JSON / 失败仅告警降级，不阻断导入
+    storylets = await _extract_storylets(
+        llm_callable,
+        module_name,
+        macro_blueprint,
+        storylet_source,
+        tier=tier_name,
+        temperature=temperature,
+    )
+
     # 状态：副作用后置——LLM 成功产出非空大纲后才原子写入归档
     result = ModuleImportResult(
         module_name=module_name,
@@ -374,6 +538,7 @@ async def import_module(
         generated_at=datetime.now(timezone.utc).isoformat(),
         char_count=len(macro_blueprint),
         regenerated=True,
+        storylets=storylets,
     )
     try:
         _write_blueprint_atomic(module_name, asdict(result))
@@ -382,6 +547,7 @@ async def import_module(
             f"写入全局故事大纲归档失败: {type(e).__name__}: {e}"
         ) from e
     logger.info(
-        "模组全局故事大纲已归档 module=%s chars=%d", module_name, result.char_count
+        "模组全局故事大纲已归档 module=%s chars=%d storylets=%d",
+        module_name, result.char_count, len(result.storylets),
     )
     return result

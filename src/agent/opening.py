@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from src.agent.directive import NarrativeDirective
 from src.agent.loop import ToolRunner, _run_pc_background_tool, _run_search_tool, run_tool_loop
+from src.agent.module_importer import get_module_storylets
 from src.agent.narrator import Narrator
 from src.agent.schemas import build_tool_schemas
 from src.core.config import get_settings
@@ -411,6 +412,13 @@ async def run_opening_narration(
             },
         )
         turn_committed = True
+        # 状态：开局克隆模组 Storylet 模板到世界池；失败随 Turn 0 回滚一并清零
+        world = storage.get_world(world_id) or {}
+        module_name = str(world.get("module_name") or "").strip()
+        if module_name:
+            module_storylets = get_module_storylets(module_name)
+            if module_storylets:
+                storage.seed_storylets(world_id, module_storylets, turn_num=0)
         if memory is not None and setup.seeded_memories:
             await memory.seed_events(world_id, setup.seeded_memories, turn_num=0)
         storage.mark_turns_solidified(world_id, [0])

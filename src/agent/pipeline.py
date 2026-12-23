@@ -22,6 +22,7 @@ from src.agent.directive import (
     ENDING_TYPES,
     NarrativeDirective,
 )
+from src.agent import storylets as storylets_runtime
 from src.agent.director import Director
 from src.agent.narrator import Narrator, narrate_with_profile
 from src.core.config import get_settings
@@ -325,6 +326,23 @@ async def run_narrated_turn(
         assistant=narration,
         directive=directive.narrative_directive,
     )
+    # 状态：常规回合落库后异步局部结算命中切片，不阻塞本轮交付
+    if directive.matched_storylets:
+        try:
+            storylets_runtime.schedule_storylet_settlement(
+                storage,
+                world_id,
+                directive.turn_num,
+                directive.matched_storylets,
+                directive.narrative_directive,
+                state_diff=directive.state_changes,
+                llm=llm if llm is not None else getattr(director, "_llm", None),
+            )
+        except Exception as e:  # noqa: BLE001  结算调度失败仅告警，不影响本轮交付
+            logger.warning(
+                "安排 Storylet 局部结算失败 world=%s turn=%s: %s",
+                world_id, directive.turn_num, e,
+            )
     # 状态：发布演播文本事件到 TraceBus，供 WebUI 双 Agent 对比区实时渲染
     await get_trace_bus().publish(make_narration_event(
         narration, world_id=world_id, turn_num=directive.turn_num,

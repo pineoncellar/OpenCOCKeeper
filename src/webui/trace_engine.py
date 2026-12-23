@@ -39,6 +39,8 @@ class TraceEvent:
       context_budget — Director 装配完成后的四层 Token 预算观测
       narration     — Narrator 演播的玩家可见叙事文本
       archivist_progress — 档案官中间态（建档/核验/快查进行中，供 30~90s 等待可见）
+      storylets_routed — 档案官回合前切片轻量路由结果（扫描数 / 命中 id / 耗时）
+      storylets_updated — 档案官切片局部结算或周期维护结果（阶段 / 生效与跳过明细）
     """
     timestamp: str
     event_type: str
@@ -295,5 +297,51 @@ def make_archivist_progress_event(
         world_id=world_id,
         turn_num=turn_num,
         data={"stage": stage, "message": message},
+        agent="archivist",
+    )
+
+
+def make_storylets_routed_event(
+    matched_ids,
+    *,
+    scanned_count: int = 0,
+    duration_ms: int = 0,
+    world_id: str = "",
+    turn_num: int = 0,
+) -> TraceEvent:
+    """构造切片路由事件：记录扫描张数、命中卡片 id 列表与路由耗时。"""
+    return TraceEvent(
+        timestamp=_now(),
+        event_type="storylets_routed",
+        world_id=world_id,
+        turn_num=turn_num,
+        data={
+            "matched_ids": list(matched_ids or []),
+            "scanned_count": int(scanned_count or 0),
+            "duration_ms": int(duration_ms or 0),
+        },
+        agent="archivist",
+    )
+
+
+def make_storylets_updated_event(
+    phase: str,
+    applied,
+    skipped,
+    *,
+    world_id: str = "",
+    turn_num: int = 0,
+) -> TraceEvent:
+    """构造切片更新事件：phase 为 settle（局部结算）或 maintain（周期维护）。"""
+    return TraceEvent(
+        timestamp=_now(),
+        event_type="storylets_updated",
+        world_id=world_id,
+        turn_num=turn_num,
+        data={
+            "phase": phase,
+            "applied": list(applied or []),
+            "skipped": list(skipped or []),
+        },
         agent="archivist",
     )

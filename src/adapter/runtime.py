@@ -85,7 +85,7 @@ async def run_app(
 
     storage = storage or Storage()
     memory = memory or Memory()
-    worker = worker or ConsolidationWorker(memory=memory, storage=storage)
+    worker = worker or ConsolidationWorker(memory=memory, storage=storage, llm=llm)
 
     # 状态：后台固化 Worker 常驻（记忆固化不阻塞玩家响应）
     worker_task = asyncio.create_task(worker.start(), name="consolidation-worker")

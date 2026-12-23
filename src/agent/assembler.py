@@ -57,6 +57,7 @@ class ContextBundle:
     has_scene_note: bool = False        # 是否注入真实手记（占位时为 False）
     has_blueprint: bool = False         # 是否读到非空全局故事大纲
     has_table_profile: bool = False     # 是否读到非空玩家风格侧写
+    storylet_ids: List[str] = field(default_factory=list)  # 本轮注入 L4 的切片 id 列表
     token_budget: Dict[str, int] = field(default_factory=dict)  # 四层 Token 估算与总计
 
     @property
@@ -275,10 +276,38 @@ def _render_memory_layer(world: Dict[str, Any]) -> Tuple[str, bool]:
     return block, has_profile
 
 
-def _render_tail_static_layer(
-    world: Dict[str, Any], pcs: List[dict], scene_block: str
+def _render_matched_storylets(
+    matched_storylets: Optional[List[Dict[str, Any]]]
 ) -> str:
-    """L4 每轮热态静态段：全局标志、调查员状态、场景手记与线索门禁按序拼接。"""
+    """本轮触发切片渲染：仅在非空时拼装小节，空则返回空串不占位。"""
+    if not matched_storylets:
+        return ""
+    lines: List[str] = ["【本轮触发切片】"]
+    for card in matched_storylets:
+        if not isinstance(card, dict):
+            continue
+        sid = str(card.get("id") or "").strip()
+        title = str(card.get("title") or "").strip() or sid or "（无标题）"
+        when = str(card.get("when_cond") or card.get("when") or "").strip()
+        content = str(card.get("content") or "").strip()
+        header = f"- {title}" + (f"（{sid}）" if sid else "")
+        if when:
+            header += f"｜触发条件：{when}"
+        lines.append(header)
+        if content:
+            lines.append(content)
+    if len(lines) == 1:
+        return ""
+    return "\n".join(lines)
+
+
+def _render_tail_static_layer(
+    world: Dict[str, Any],
+    pcs: List[dict],
+    scene_block: str,
+    matched_storylets: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """L4 每轮热态静态段：全局标志、调查员状态、场景手记与触发切片按序拼接。"""
     flags_block = "【全局标志】\n" + _render_flags(
         world.get("game_phase") or "", world.get("global_flags") or {}
     )
@@ -292,6 +321,9 @@ def _render_tail_static_layer(
     parts = [flags_block, pcs_block]
     if scene_block:
         parts.append(scene_block)
+    storylet_block = _render_matched_storylets(matched_storylets)
+    if storylet_block:
+        parts.append(storylet_block)
     return "\n\n".join(parts)
 
 
@@ -363,11 +395,13 @@ def assemble(
     action: Optional[str] = None,
     limit: Optional[int] = None,
     system: Optional[str] = None,
+    matched_storylets: Optional[List[Dict[str, Any]]] = None,
 ) -> ContextBundle:
     """装配主 Agent 初始上下文；世界不存在抛 WorldNotFoundError。
 
     limit 为近程对话注入轮数，缺省取 config.context.assembler.recent_turns（默认 10）；
-    system 可覆盖默认元认知指令（测试与多场景定制用）。
+    system 可覆盖默认元认知指令（测试与多场景定制用）；
+    matched_storylets 非空时在 L4 场景手记之后、近程对话之前注入触发切片。
     """
     world = storage.get_world(world_id)
     if world is None:
@@ -383,7 +417,9 @@ def assemble(
     )
     blueprint_block, has_blueprint = _render_blueprint_layer(world)
     memory_block, has_table_profile = _render_memory_layer(world)
-    tail_static = _render_tail_static_layer(world, pcs, scene_block)
+    tail_static = _render_tail_static_layer(
+        world, pcs, scene_block, matched_storylets
+    )
     snapshot = "\n\n".join([blueprint_block, memory_block, tail_static])
     recent, recent_count = _render_recent(turns)
     action_block = f"【本轮行动】\n{action}" if action else ""
@@ -414,5 +450,10 @@ def assemble(
         has_scene_note=has_scene_note,
         has_blueprint=has_blueprint,
         has_table_profile=has_table_profile,
+        storylet_ids=[
+            str(card.get("id"))
+            for card in (matched_storylets or [])
+            if isinstance(card, dict) and card.get("id")
+        ],
         token_budget=token_budget,
     )

@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import Any, Awaitable, Callable, Optional
 
 from src.agent.assembler import assemble
+from src.agent import storylets as storylets_runtime
 from src.agent.loop import _brief, build_default_runner, run_tool_loop
 from src.core.config import get_settings
 from src.core.log import get_logger
@@ -104,7 +105,23 @@ class Director:
         logger.info(
             "回合开始 world=%s turn=%s action=%s", world_id, turn, _brief(action)
         )
-        bundle = assemble(self._storage, world_id, action=action)
+        # 状态：装配前轻量路由本轮触发切片；空池零 LLM，异常只记 warning 降级为空
+        try:
+            matched_storylets = await storylets_runtime.route_storylets(
+                self._storage, world_id, action, llm=self._llm, turn_num=turn
+            )
+        except Exception as e:  # noqa: BLE001  路由异常绝不阻断主回合
+            logger.warning(
+                "Storylet 路由调用异常，按空命中继续 world=%s turn=%s: %s",
+                world_id, turn, e,
+            )
+            matched_storylets = []
+        bundle = assemble(
+            self._storage,
+            world_id,
+            action=action,
+            matched_storylets=matched_storylets,
+        )
         # 状态：装配完成即发布四层 Token 预算事件，供 WebUI 观测上下文膨胀来源
         await get_trace_bus().publish(make_context_budget_event(
             bundle.token_budget,
@@ -201,4 +218,5 @@ class Director:
             is_ending=is_ending,
             ending_type=ending_type,
             combat_intro=combat_intro,
+            matched_storylets=matched_storylets,
         )

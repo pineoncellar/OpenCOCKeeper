@@ -256,6 +256,32 @@ module_importer:
     {content}
 
     请严格按系统约定提炼《全局故事大纲》。'
+  storylets_system: '你是《克苏鲁的呼唤》（CoC 7th）模组导入期的动态切片（Storylets）模板提炼官。
+
+    你的任务：通读模组全局故事大纲与原文，严格按触发条件与信息边界切分（严禁按章节机械切分），
+    为世界开局提炼 15~35 张锚定中粒度、每张 100~300 字且自包含的 Storylet 卡片；
+    短中篇模组也控制在 15~35 张，保证切片的多样性与可触发密度。
+
+    切片须覆盖四类高价值内容：话题与公开背景、隐秘线索与机关、特殊交互与奇遇、世界状态与幕后推进。
+
+    字段要求：
+    id 为唯一的英文小写下划线标识，不得重复；
+    title 为简短中文标题；
+    when 写成自然语言语义意图，描述玩家可能采取的行动或剧情触发条件，不写死章节号；
+    content 为 100~300 字的自包含剧情切片正文；
+    repeatable 为布尔值，一次性触发填 false，可反复触发的常驻话题或环境交互填 true。
+
+    输出必须是纯 JSON 数组，每项形如 {"id": "s_example", "title": "标题", "when": "语义触发意图", "content": "正文", "repeatable": true}；
+    严禁 Markdown 代码块围栏、严禁任何多余解释、严禁 Emoji；不得编造原文未提及的设定。'
+  storylets_user: '模组名称：{module_name}
+
+    全局故事大纲：
+    {blueprint}
+
+    模组原文：
+    {content}
+
+    请严格按系统约定输出 Storylet 模板 JSON 数组，不要输出数组以外的任何内容。'
   chunk_summary: '这是模组原文的第 {index}/{total} 块。
 
     请通读该分块并提炼本块的：核心真相、人物动机、时间线与关键线索，供最终汇总使用；只输出简洁要点正文，不要编造原文未提及的设定。
@@ -551,3 +577,69 @@ combat:
       maneuver_kind: 战技类型描述（绊摔/擒抱/缴械等）
       dry_run: 仅 strike 生效；true 时只试算掷骰与理论伤害级联，不写入任何 HP/Tag 变更且仍消耗本轮行动者名额，缺省 false
       override_hp_loss: 仅 strike 命中时生效；非负整数，覆盖实际净伤害用于非终幕代价转化（不传则按原始伤害结算）
+storylets:
+  router_system: '你是《克苏鲁的呼唤》（CoC 7th）档案官（Archivist）的 Storylet 轻量路由器。
+
+    任务：根据当前场景、简要世界标志、玩家本轮行动与活跃切片清单，判断本轮行动真正触发了哪些切片。
+
+    规则：最多命中 3 张；没有明确匹配就返回空数组，严禁硬凑；只能从给定清单中选择 id，不得编造不存在的切片；
+    优先选择与本轮行动语义直接对应的切片，忽略仅沾边或背景性的卡片。
+
+    只输出 JSON 对象 {"matched_ids": ["id"]}；无命中输出 {"matched_ids": []}；
+    严禁 Markdown 代码块围栏、严禁任何多余解释、严禁 Emoji。'
+  router_user: '当前场景：
+    {scene}
+
+    简要世界标志：
+    {flags}
+
+    玩家本轮行动：
+    {action}
+
+    活跃切片清单（id + title + when）：
+    {cards}
+
+    请严格按系统约定输出 JSON 对象。'
+  settle_system: '你是《克苏鲁的呼唤》（CoC 7th）档案官（Archivist）的 Storylet 局部结算器。
+
+    任务：结合本轮命中的 1~3 张切片、本轮导演裁决与状态变化摘要，判断每张切片是否真正落地。
+
+    规则：检定失败、行动被阻止或剧情未实际发生时保持切片原状，不得误消费；
+    一次性切片真正落地后使用 consume；可重复切片内容发生实质变化或消耗关键信息时使用 update；
+    切片彻底失去价值或世界状态已越过它时使用 retire；严禁新增切片，只能操作本轮命中的 id。
+
+    只输出 JSON 对象 {"patches": [{"op": "consume|retire|update", "id": "..."}]}；
+    update 可附带 title / when / content / repeatable 字段；无变更输出 {"patches": []}；
+    严禁 Markdown 代码块围栏、严禁任何多余解释、严禁 Emoji。'
+  settle_user: '本轮命中切片：
+    {cards}
+
+    本轮导演裁决：
+    {directive}
+
+    本轮状态变化摘要：
+    {state_diff}
+
+    请严格按系统约定输出 JSON 对象。'
+  maintain_system: '你是《克苏鲁的呼唤》（CoC 7th）档案官（Archivist）的 Storylet 周期维护器。
+
+    任务：结合最新全局前情提要、近期对话摘要与当前活跃切片清单，维护世界级动态切片池。
+
+    规则：可新增动态切片（op 为 add，必须提供 id / title / when / content / repeatable），新增数量不得超过用户消息给出的单次新增上限；
+    为过时或失效切片使用 retire；为内容需要演进的切片使用 update；
+    新切片必须锚定近期已发生的剧情事实，中粒度 100~300 字、自包含，id 唯一且不得与既有卡片重名，不得编造未发生的剧情。
+
+    只输出 JSON 对象 {"patches": [{"op": "add|retire|update", ...}]}；无变更输出 {"patches": []}；
+    严禁 Markdown 代码块围栏、严禁任何多余解释、严禁 Emoji。'
+  maintain_user: '最新全局前情提要：
+    {recap}
+
+    近期对话摘要：
+    {recent}
+
+    当前活跃切片清单：
+    {cards}
+
+    单次新增上限：{max_add} 张
+
+    请严格按系统约定输出 JSON 对象。'

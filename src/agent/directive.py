@@ -75,6 +75,7 @@ class NarrativeDirective:
     is_ending: bool = False                   # 是否终局轮（模型权威的叙事信号，非程序判定）
     ending_type: str = ""                     # 终局类型 HD/TD/BD，非终局为空串
     combat_intro: str = ""                    # 战斗开场公告（start_combat 后由程序生成，透传 Narrator 宣布战斗开始）
+    matched_storylets: List[Dict[str, Any]] = field(default_factory=list)  # 本轮命中的触发切片（供回合后局部结算）
 
 
 def extract_narrative_directive(

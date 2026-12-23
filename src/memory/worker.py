@@ -55,12 +55,14 @@ class ConsolidationWorker:
         min_interval: Optional[float] = None,
         batch_limit: Optional[int] = None,
         worlds: Optional[List[str]] = None,
+        llm: Optional[Any] = None,
     ) -> None:
         """memory 为 Memory 门面（真实或 FakeMemory）；worlds=None 时扫描全部活跃世界。"""
         from ..core.db import get_db
 
         self._memory = memory
         self._storage = storage or Storage(db=get_db())
+        self._llm = llm
         settings = get_settings()
         self.poll_interval = float(
             poll_interval
@@ -220,7 +222,7 @@ class ConsolidationWorker:
             try:
                 if not self._should_consolidate(world_id, force=force):
                     return
-                result = await self._memory.consolidate(world_id)
+                result = await self._consolidate_world(world_id)
                 now = time.time()
                 self._last_consolidated[world_id] = now
                 self._last_consolidated_at = _fmt_ts(now)
@@ -235,6 +237,33 @@ class ConsolidationWorker:
             except Exception as e:  # noqa: BLE001
                 # 状态：失败不标记进度——consolidate 副作用后置，下个周期整批重试
                 logger.error(f"固化失败 world={world_id}: {e}", exc_info=True)
+
+    async def _consolidate_world(self, world_id: str):
+        """执行单世界记忆固化，成功推进后尝试周期 Storylet 维护。
+
+        维护失败只记 warning，绝不回滚或阻断已完成的记忆固化。
+        """
+        result = await self._memory.consolidate(world_id)
+        if result is not None and getattr(result, "ok", False):
+            turn_num = None
+            turns = getattr(result, "turns_solidified", None) or []
+            if turns:
+                try:
+                    turn_num = int(turns[-1])
+                except (TypeError, ValueError):
+                    turn_num = None
+            try:
+                # 状态：延迟导入避免 agent <-> memory 加载期循环依赖
+                from ..agent import storylets as storylets_runtime
+
+                await storylets_runtime.maintain_storylets(
+                    self._storage, world_id, turn_num=turn_num, llm=self._llm,
+                )
+            except Exception as e:  # noqa: BLE001  维护失败不回滚、不阻断主固化
+                logger.warning(
+                    "Storylet 周期维护失败 world=%s: %s", world_id, e
+                )
+        return result
 
     def _should_consolidate(
         self, world_id: str, *, force: bool = False
@@ -305,6 +334,10 @@ async def rollback_world(
 
 async def _rollback_unlocked(storage: Storage, memory, world_id: str, turn_num: int) -> int:
     """无锁回档主体：SQLite 目标轮次存在才撤销物理状态，随后必清 RAG。"""
+    # 状态：先取消挂起的局部结算并等其收尾，再撤销物理状态，避免回档后补写孤儿历史
+    from ..agent import storylets as storylets_runtime
+
+    await storylets_runtime.cancel_pending_settlement(world_id)
     # 状态：目标轮次已删/已裁剪则视为已撤销，跳过物理段、仅补 RAG（幂等重试安全）
     if storage.get_turn(world_id, turn_num) is not None:
         undone = storage.undo_from(world_id, turn_num)
