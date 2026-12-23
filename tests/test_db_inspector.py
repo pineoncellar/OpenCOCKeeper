@@ -55,10 +55,18 @@ async def test_api_list_worlds_without_scene(storage, world_id):
 
 async def test_api_get_world_includes_scene_notes(storage, world_id):
     storage.upsert_scene_note(
-        world_id, "scene_0001", scene_name="玛丽家", clues=[{"id": "clue_a", "gate": "g", "truth": "t"}],
+        world_id, "scene_0001", scene_name="玛丽家", base_note="阴冷潮湿的旧宅",
     )
     data = await _json(await api_get_world(_Req(storage, match_info={"id": world_id})))
     notes = data["world"]["scene_notes"]
     assert len(notes) == 1
     assert notes[0]["scene_name"] == "玛丽家"
-    assert notes[0]["clues"][0]["id"] == "clue_a"
+    assert notes[0]["base_note"] == "阴冷潮湿的旧宅"
+    assert set(notes[0]) == {
+        "world_id",
+        "scene_key",
+        "scene_name",
+        "base_note",
+        "arrival_snapshot",
+        "updated_at_turn",
+    }

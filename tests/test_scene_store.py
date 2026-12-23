@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
 """
 @File     :   test_scene_store.py
-@Desc     :   场景手记存储层测试：迁移 9 表结构、scene_notes 冷热双列 CRUD、活跃场景软状态、级联清理
+@Desc     :   场景手记存储层测试：迁移 9 建表、迁移 12 重建 6 列、scene_notes CRUD、活跃场景软状态、级联清理
 @Note     :   所有用例走 conftest 独立临时库 + 900 测试段 world_id，不触碰真实 data/app.db；
-             契约见 docs/Archivist设计.md 第四、七节（clues 与 revealed_clues 为 JSON 数组，
-             revealed_clues=None 表示不改动该列）
+             契约见 docs/Archivist设计.md：scene_notes 仅保留 6 列客观资料与软状态
 """
 
 from __future__ import annotations
@@ -14,39 +13,36 @@ import pytest
 from src.core.db import Database
 from src.core.exceptions import WorldNotFoundError
 from src.core.ids import make_world_id
+from src.storage.diff import empty_diff, is_empty
+from src.storage.schema import MIGRATIONS
 from src.storage.storage import Storage
 
 SCENE_KEY = "scene_0001"
 MODULE = "test_module.docx"
-
-
-def _clue(clue_id: str, gate: str = "搜查衣柜内部", truth: str = "衣柜里藏着血衣") -> dict:
-    return {"id": clue_id, "gate": gate, "truth": truth, "retired": False}
+SCENE_NOTE_COLUMNS = {
+    "world_id",
+    "scene_key",
+    "scene_name",
+    "base_note",
+    "arrival_snapshot",
+    "updated_at_turn",
+}
 
 
 # ====================================================================
-# 迁移 9
+# 迁移 9 与迁移 12
 # ====================================================================
 
 
-def test_migration_9_creates_scene_notes_schema(storage, tmp_db):
+def test_migration_12_scene_notes_schema(storage, tmp_db):
     with tmp_db.read() as conn:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(scene_notes)")}
         world_cols = {row[1] for row in conn.execute("PRAGMA table_info(world_state)")}
         indexes = {row[1] for row in conn.execute("PRAGMA index_list(scene_notes)")}
-    assert cols == {
-        "world_id",
-        "scene_key",
-        "scene_name",
-        "base_note",
-        "clues",
-        "revealed_clues",
-        "arrival_snapshot",
-        "updated_at_turn",
-    }
+    assert cols == SCENE_NOTE_COLUMNS
     assert "active_scene_key" in world_cols
     assert "idx_scene_notes_world" in indexes
-    assert tmp_db.user_version() == 11
+    assert tmp_db.user_version() == 12
 
 
 def test_migration_9_tolerates_leftover_column(tmp_path):
@@ -56,11 +52,80 @@ def test_migration_9_tolerates_leftover_column(tmp_path):
     with db.transaction() as conn:
         conn.execute("PRAGMA user_version = 8")  # 状态：模拟版本落后但结构已含该列的残留库
     Storage(db=db)  # 预检命中则不再 ALTER
+    assert db.user_version() == 12
+
+
+def test_migration_12_rebuilds_scene_notes_and_is_idempotent(tmp_path):
+    """迁移 11 旧库带线索列时重建为精确 6 列并保留数据；重复执行保持幂等。"""
+    db = Database(tmp_path / "legacy_scene.db")
+    db.migrate(MIGRATIONS[:11])
     assert db.user_version() == 11
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO world_state (world_id) VALUES (?)", ("world_legacy",))
+        conn.execute(
+            "INSERT INTO scene_notes (world_id, scene_key, scene_name, base_note, "
+            "clues, revealed_clues, arrival_snapshot, updated_at_turn) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "world_legacy",
+                SCENE_KEY,
+                "玛丽家",
+                "旧底稿",
+                '[{"id": "clue_a"}]',
+                '["clue_a"]',
+                "双层木构旧宅",
+                4,
+            ),
+        )
+    assert db.migrate(MIGRATIONS) == 12
+    with db.read() as conn:
+        cols = [row[1] for row in conn.execute("PRAGMA table_info(scene_notes)")]
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(scene_notes)")}
+        row = conn.execute(
+            "SELECT * FROM scene_notes WHERE world_id = ? AND scene_key = ?",
+            ("world_legacy", SCENE_KEY),
+        ).fetchone()
+    assert cols == [
+        "world_id",
+        "scene_key",
+        "scene_name",
+        "base_note",
+        "arrival_snapshot",
+        "updated_at_turn",
+    ]
+    assert "idx_scene_notes_world" in indexes
+    assert dict(row) == {
+        "world_id": "world_legacy",
+        "scene_key": SCENE_KEY,
+        "scene_name": "玛丽家",
+        "base_note": "旧底稿",
+        "arrival_snapshot": "双层木构旧宅",
+        "updated_at_turn": 4,
+    }
+    # 状态：回拨版本号重跑迁移 12，预检命中 6 列后应直接返回，不破坏数据
+    with db.transaction() as conn:
+        conn.execute("PRAGMA user_version = 11")
+    assert db.migrate(MIGRATIONS) == 12
+    with db.read() as conn:
+        cols_again = [row[1] for row in conn.execute("PRAGMA table_info(scene_notes)")]
+        count = conn.execute("SELECT COUNT(*) FROM scene_notes").fetchone()[0]
+    assert cols_again == cols
+    assert count == 1
 
 
 # ====================================================================
-# scene_notes 冷热双列
+# diff 三分区
+# ====================================================================
+
+
+def test_empty_diff_has_only_three_partitions():
+    diff = empty_diff()
+    assert set(diff) == {"numeric_changes", "tags", "inventory"}
+    assert is_empty(diff) is True
+
+
+# ====================================================================
+# scene_notes CRUD
 # ====================================================================
 
 
@@ -74,18 +139,19 @@ def test_upsert_scene_note_roundtrip(storage, world_id):
         SCENE_KEY,
         scene_name="玛丽家",
         base_note="# 场景手记：玛丽家\n\n### 1. 场景风貌与公开陈设\n- 环境基调：阴冷潮湿",
-        clues=[_clue("clue_closet_blood")],
         arrival_snapshot="双层木构旧宅，窗帘紧闭",
         updated_at_turn=7,
     )
     assert note["world_id"] == world_id
     assert note["scene_key"] == SCENE_KEY
     assert note["scene_name"] == "玛丽家"
-    assert note["clues"] == [_clue("clue_closet_blood")]  # JSON 列往返为结构
-    assert note["revealed_clues"] == []
     assert note["arrival_snapshot"] == "双层木构旧宅，窗帘紧闭"
     assert note["updated_at_turn"] == 7
-    assert storage.get_scene_note(world_id, SCENE_KEY)["clues"] == [_clue("clue_closet_blood")]
+    assert set(note) == SCENE_NOTE_COLUMNS
+    assert (
+        storage.get_scene_note(world_id, SCENE_KEY)["base_note"]
+        == note["base_note"]
+    )
 
 
 def test_upsert_scene_note_overwrites_base_note(storage, world_id):
@@ -93,14 +159,6 @@ def test_upsert_scene_note_overwrites_base_note(storage, world_id):
     note = storage.upsert_scene_note(world_id, SCENE_KEY, scene_name="玛丽家", base_note="新底稿")
     assert note["base_note"] == "新底稿"
     assert len(storage.list_scene_notes(world_id)) == 1  # 同 key 覆盖而非新增行
-
-
-def test_upsert_scene_note_revealed_none_keeps_existing(storage, world_id):
-    """revealed_clues=None 表示本次不改动该列——重审写底稿时绝不能冲掉解锁记录。"""
-    storage.upsert_scene_note(world_id, SCENE_KEY, revealed_clues=["clue_a"])
-    note = storage.upsert_scene_note(world_id, SCENE_KEY, base_note="重审后的新描述")
-    assert note["revealed_clues"] == ["clue_a"]
-    assert note["base_note"] == "重审后的新描述"
 
 
 def test_upsert_scene_note_missing_world_raises(storage):
@@ -126,16 +184,6 @@ def test_list_scene_notes_isolated_and_ordered(storage):
     assert [n["scene_key"] for n in notes] == ["scene_0001", "scene_0002"]
     assert [n["scene_name"] for n in notes] == ["门厅", "二楼书房"]
     assert [n["scene_key"] for n in storage.list_scene_notes(b)] == ["scene_0009"]
-
-
-def test_set_revealed_clues_dedupes(storage, world_id):
-    storage.upsert_scene_note(world_id, SCENE_KEY, clues=[_clue("clue_a")])
-    assert storage.set_revealed_clues(world_id, SCENE_KEY, ["clue_a", "clue_a", "clue_b"]) is True
-    assert storage.get_scene_note(world_id, SCENE_KEY)["revealed_clues"] == ["clue_a", "clue_b"]
-
-
-def test_set_revealed_clues_missing_scene_returns_false(storage, world_id):
-    assert storage.set_revealed_clues(world_id, "scene_9999", ["clue_a"]) is False
 
 
 # ====================================================================
@@ -172,3 +220,25 @@ def test_delete_world_cascades_scene_notes(storage, world_id, tmp_db):
             "SELECT COUNT(*) FROM scene_notes WHERE world_id = ?", (world_id,)
         ).fetchone()[0]
     assert left == 0
+
+
+def test_undo_ignores_legacy_scene_clues_diff(storage, world_id):
+    """历史 state_diff 含已废弃的 scene_clues 分区时，回档须正常撤销数值并安全忽略旧键。"""
+    storage.create_entity(world_id, "pc_01", "pc", "费莉西蒂", hp=10, hp_max=10)
+    legacy_diff = {
+        "numeric_changes": {"pc_01.hp": -2},
+        "tags": {},
+        "inventory": {},
+        "scene_clues": {"scene_0001": {"added": ["old_clue"], "removed": []}},
+    }
+    storage.commit_turn(
+        world_id,
+        1,
+        context_data={"user": "搜查", "assistant": "受伤"},
+        state_diff=legacy_diff,
+    )
+    assert storage.get_entity(world_id, "pc_01")["hp"] == 8
+
+    undone = storage.undo_turn(world_id, 1)
+    assert undone is not None
+    assert storage.get_entity(world_id, "pc_01")["hp"] == 10

@@ -97,7 +97,7 @@ async def api_get_world(request: web.Request) -> web.Response:
         return _err(404, "WorldNotFound", f"世界不存在: {w_id}")
     recent = storage.get_recent_turns(w_id, limit=1)
     world["recent_summary"] = _turn_summary(recent[-1]) if recent else None
-    # 全量场景手记（含门禁与解锁进度），供数据剖析器查看
+    # 全量场景手记，供数据剖析器查看
     world["scene_notes"] = storage.list_scene_notes(w_id)
     world["storylets"] = storage.list_storylets(w_id)
     return web.json_response({"world": world})

@@ -72,30 +72,11 @@ def _decode_turn(row: sqlite3.Row) -> dict:
     return result
 
 
-def _decode_scene_note(row: sqlite3.Row) -> dict:
-    """场景手记行解码：clues / revealed_clues 两个 JSON 列还原为结构。"""
-    result = dict(row)
-    result["clues"] = cjson.loads_or(result.get("clues")) or []
-    result["revealed_clues"] = cjson.loads_or(result.get("revealed_clues")) or []
-    return result
-
-
 def _decode_storylet(row: sqlite3.Row) -> dict:
     """Storylet 行解码：repeatable 整数列还原为 bool。"""
     result = dict(row)
     result["repeatable"] = bool(result.get("repeatable"))
     return result
-
-
-def _dedupe(values: List[str]) -> List[str]:
-    """解锁清单去重且保序（重复项对程序无意义，只会让 diff 噪音变大）。"""
-    seen: set = set()
-    out: List[str] = []
-    for value in values:
-        if value not in seen:
-            seen.add(value)
-            out.append(value)
-    return out
 
 
 # ============================================
@@ -297,17 +278,17 @@ class Storage:
         return self.get_world(world_id)
 
     # ============================================
-    # 场景手记与活跃场景（冷热双列）
+    # 场景手记与活跃场景
     # ============================================
 
     def get_scene_note(self, world_id: str, scene_key: str) -> Optional[dict]:
-        """读取单个场景手记（clues/revealed_clues 已解码）；不存在返回 None。"""
+        """读取单个场景手记；不存在返回 None。"""
         with self._db.read() as conn:
             row = conn.execute(
                 "SELECT * FROM scene_notes WHERE world_id = ? AND scene_key = ?",
                 (world_id, scene_key),
             ).fetchone()
-        return _decode_scene_note(row) if row else None
+        return dict(row) if row else None
 
     def list_scene_notes(self, world_id: str) -> List[dict]:
         """列出某世界全部场景手记（按 scene_key 升序，导出与 Inspector 用）。"""
@@ -316,7 +297,7 @@ class Storage:
                 "SELECT * FROM scene_notes WHERE world_id = ? ORDER BY scene_key",
                 (world_id,),
             ).fetchall()
-        return [_decode_scene_note(r) for r in rows]
+        return [dict(r) for r in rows]
 
     def upsert_scene_note(
         self,
@@ -325,35 +306,20 @@ class Storage:
         *,
         scene_name: str = "",
         base_note: str = "",
-        clues: Optional[List[dict]] = None,
         arrival_snapshot: str = "",
         updated_at_turn: int = 0,
-        revealed_clues: Optional[List[str]] = None,
     ) -> dict:
-        """写入/刷新场景手记：冷列（底稿与门禁）与热列（解锁清单）一次落库。
-
-        revealed_clues 传 None 表示本次不改动该列——重审刷新底稿时既有解锁记录
-        必须原样保留（热状态只能经本参数或 set_revealed_clues 变更）。
-        """
+        """写入/刷新场景手记的 6 列数据（场景名、底稿、到达快照与更新轮次）。"""
         if not scene_key:
             raise ValueError("scene_key 不能为空")  # 状态：空 key 会写出无法被指向的孤儿行
         self._require_world(world_id)
         with self._db.transaction() as conn:
-            existing = conn.execute(
-                "SELECT revealed_clues FROM scene_notes WHERE world_id = ? AND scene_key = ?",
-                (world_id, scene_key),
-            ).fetchone()
-            if revealed_clues is None:
-                revealed = (cjson.loads_or(existing["revealed_clues"]) or []) if existing else []
-            else:
-                revealed = _dedupe(revealed_clues)
             conn.execute(
                 "INSERT INTO scene_notes "
-                "(world_id, scene_key, scene_name, base_note, clues, revealed_clues, "
-                "arrival_snapshot, updated_at_turn) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "(world_id, scene_key, scene_name, base_note, arrival_snapshot, "
+                "updated_at_turn) VALUES (?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(world_id, scene_key) DO UPDATE SET "
                 "scene_name = excluded.scene_name, base_note = excluded.base_note, "
-                "clues = excluded.clues, revealed_clues = excluded.revealed_clues, "
                 "arrival_snapshot = excluded.arrival_snapshot, "
                 "updated_at_turn = excluded.updated_at_turn",
                 (
@@ -361,28 +327,11 @@ class Storage:
                     scene_key,
                     scene_name,
                     base_note,
-                    cjson.dumps(clues or []),
-                    cjson.dumps(revealed),
                     arrival_snapshot,
                     int(updated_at_turn),
                 ),
             )
         return self.get_scene_note(world_id, scene_key)
-
-    def set_revealed_clues(
-        self, world_id: str, scene_key: str, revealed: List[str]
-    ) -> bool:
-        """整体覆写某场景的解锁清单；场景行不存在返回 False（调用方决定是否告警）。
-
-        供 state_diff 第四分区 scene_clues 的应用与回档逆向撤销使用。
-        """
-        with self._db.transaction() as conn:
-            cur = conn.execute(
-                "UPDATE scene_notes SET revealed_clues = ? "
-                "WHERE world_id = ? AND scene_key = ?",
-                (cjson.dumps(_dedupe(revealed)), world_id, scene_key),
-            )
-        return cur.rowcount > 0
 
     def get_active_scene_key(self, world_id: str) -> str:
         """读取世界当前活跃场景标识；无场景概念（路途/时间跳跃）时为空串。"""
@@ -1141,25 +1090,6 @@ class Storage:
                     "WHERE world_id = ? AND id = ?",
                     (cjson.dumps(current), world_id, entity_id),
                 )
-        # scene_clues 分区：按场景分组读改写 revealed_clues（与 tags/inventory 同构）
-        for scene_key, holder in (diff.get("scene_clues") or {}).items():
-            row = conn.execute(
-                "SELECT revealed_clues FROM scene_notes WHERE world_id = ? AND scene_key = ?",
-                (world_id, scene_key),
-            ).fetchone()
-            if row is None:
-                # 状态：场景行不存在（手记被清理或 key 笔误）→ 跳过不中断整轮，留日志可查
-                logger.warning(
-                    "scene_clues 目标场景不存在，已跳过: world=%s scene=%s", world_id, scene_key
-                )
-                continue
-            current = cjson.loads_or(row["revealed_clues"]) or []
-            self._apply_list_diff(current, holder, "scene_clues")
-            conn.execute(
-                "UPDATE scene_notes SET revealed_clues = ? "
-                "WHERE world_id = ? AND scene_key = ?",
-                (cjson.dumps(current), world_id, scene_key),
-            )
 
     @staticmethod
     def _apply_list_diff(current: list, holder: dict, group_name: str) -> None:
@@ -1217,9 +1147,10 @@ class Storage:
         """导出某世界全量数据（各表原始行），供全量存档；世界不存在返回 None。
 
         JSON 列保持库内原始文本（player_ids/global_flags/attributes_and_skills/
-        inventory/tags/background/context_data/state_diff/clues/revealed_clues），
+        inventory/tags/background/context_data/state_diff），
         import_world 直插即可。scene_notes 为迁移 9 新增、world_storylets 与
-        storylet_history 为迁移 11 新增，旧存档无这些键时导入按空列表降级。
+        storylet_history 为迁移 11 新增，旧存档无这些键时导入按空列表降级；
+        scene_notes 仅导出 6 列，不含已移除的线索门禁列。
         """
         if self.get_world(world_id) is None:
             return None
@@ -1239,7 +1170,8 @@ class Storage:
                 (world_id,),
             ).fetchall()
             scenes = conn.execute(
-                "SELECT * FROM scene_notes WHERE world_id = ? ORDER BY scene_key",
+                "SELECT world_id, scene_key, scene_name, base_note, arrival_snapshot, "
+                "updated_at_turn FROM scene_notes WHERE world_id = ? ORDER BY scene_key",
                 (world_id,),
             ).fetchall()
             storylets = conn.execute(
@@ -1346,10 +1278,10 @@ class Storage:
                     (world_id, h.get("role", ""), h.get("content", ""),
                      h.get("created_at") or _now_iso()),
                 )
-            # 场景手记（含解锁进度）：world_id 改写，JSON 列保持原文直插
+            # 场景手记：world_id 改写，仅写入 6 列，旧存档多余线索键按忽略处理
             scols = [
-                "world_id", "scene_key", "scene_name", "base_note", "clues",
-                "revealed_clues", "arrival_snapshot", "updated_at_turn",
+                "world_id", "scene_key", "scene_name", "base_note",
+                "arrival_snapshot", "updated_at_turn",
             ]
             for s in scenes:
                 conn.execute(
@@ -1360,8 +1292,6 @@ class Storage:
                         s.get("scene_key", ""),
                         s.get("scene_name", ""),
                         s.get("base_note", ""),
-                        s.get("clues", "[]"),
-                        s.get("revealed_clues", "[]"),
                         s.get("arrival_snapshot", ""),
                         s.get("updated_at_turn", 0),
                     ],

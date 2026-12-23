@@ -213,25 +213,31 @@ async def test_adapter_save_list_and_load_save(storage, world_id, fake_llm, back
 
 
 def _seed_scene_note(storage, world_id) -> None:
-    """写入一份带解锁记录与活跃场景的世界手记。"""
+    """写入一份场景手记并设置活跃场景。"""
     storage.upsert_scene_note(
         world_id,
         "scene_0001",
         scene_name="玛丽家",
         base_note="# 场景手记：玛丽家\n### 1. 场景风貌与公开陈设\n- 阴冷潮湿",
-        clues=[{"id": "clue_a", "gate": "搜查衣柜", "truth": "血衣", "retired": False}],
         arrival_snapshot="双层木构旧宅，窗帘紧闭",
         updated_at_turn=3,
-        revealed_clues=["clue_a"],
     )
     storage.set_active_scene_key(world_id, "scene_0001")
 
 
 def test_export_import_roundtrip_keeps_scene_notes(storage, world_id):
-    """导出后改名导入：手记、解锁记录、活跃场景三者全部保真。"""
+    """导出后改名导入：手记 6 列与活跃场景保真。"""
     _seed_scene_note(storage, world_id)
     data = storage.export_world(world_id)
     assert data["scene_notes"][0]["scene_key"] == "scene_0001"
+    assert set(data["scene_notes"][0]) == {
+        "world_id",
+        "scene_key",
+        "scene_name",
+        "base_note",
+        "arrival_snapshot",
+        "updated_at_turn",
+    }
 
     target = "world_scene_restored"
     storage.import_world(data, target)
@@ -239,11 +245,26 @@ def test_export_import_roundtrip_keeps_scene_notes(storage, world_id):
     note = storage.get_scene_note(target, "scene_0001")
     assert note["scene_name"] == "玛丽家"
     assert note["base_note"].startswith("# 场景手记：玛丽家")
-    assert note["clues"][0]["id"] == "clue_a"
-    assert note["revealed_clues"] == ["clue_a"]
     assert note["arrival_snapshot"] == "双层木构旧宅，窗帘紧闭"
     assert note["updated_at_turn"] == 3
+    assert "clues" not in note and "revealed_clues" not in note
     assert storage.get_active_scene_key(target) == "scene_0001"
+
+
+def test_import_ignores_legacy_scene_clue_keys(storage, world_id):
+    """旧存档 scene_notes 带 clues / revealed_clues 键时导入忽略，不报错不落库。"""
+    _seed_scene_note(storage, world_id)
+    data = storage.export_world(world_id)
+    data["scene_notes"][0]["clues"] = [{"id": "clue_a"}]
+    data["scene_notes"][0]["revealed_clues"] = ["clue_a"]
+
+    target = "world_scene_legacy_clues"
+    storage.import_world(data, target)
+
+    note = storage.get_scene_note(target, "scene_0001")
+    assert note is not None
+    assert "clues" not in note and "revealed_clues" not in note
+    assert note["scene_name"] == "玛丽家"
 
 
 def test_import_legacy_snapshot_without_scene_notes(storage, world_id):
@@ -276,5 +297,6 @@ async def test_save_restore_world_keeps_scene_notes(storage, world_id, backup_ro
 
     note = storage.get_scene_note(restored, "scene_0001")
     assert note is not None
-    assert note["revealed_clues"] == ["clue_a"]
+    assert note["base_note"].startswith("# 场景手记：玛丽家")
+    assert "clues" not in note and "revealed_clues" not in note
     assert storage.get_active_scene_key(restored) == "scene_0001"

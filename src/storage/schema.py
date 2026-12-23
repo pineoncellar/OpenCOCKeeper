@@ -6,7 +6,8 @@
              world_state，ON DELETE CASCADE 保证删世界时级联清理，杜绝孤儿数据；
              迁移 1 为 world_state 补充 global_recap 宏观前情提要列；
              迁移 9 与迁移 10 为 callable（ALTER 无 IF NOT EXISTS，需先 PRAGMA 预检）；
-             迁移 11 新增 world_storylets 动态切片池与 storylet_history 快照日志
+             迁移 11 新增 world_storylets 动态切片池与 storylet_history 快照日志；
+             迁移 12 重建 scene_notes 为 6 列，彻底移除 clues 与 revealed_clues
 """
 
 from __future__ import annotations
@@ -24,8 +25,8 @@ from ..core.db import Migration
 def _migrate_scene_notes(conn: sqlite3.Connection) -> None:
     """建 scene_notes 表并给 world_state 补 active_scene_key 列。
 
-    冷热双列：base_note / clues / arrival_snapshot 为冷（仅 Archivist 写，
-    回档不抹）；revealed_clues 为热（随 state_diff 第四分区 scene_clues 逆向撤销）。
+    历史迁移：原建表含 clues / revealed_clues 两列，迁移 12 已重建为 6 列并移除
+    state_diff 第四分区 scene_clues；此处保留原建表以兼容老库按序升级。
     active_scene_key 对齐 combat_runtime 范式——程序权威软状态，整块读写、
     不进 state_diff；因 ALTER TABLE 无 IF NOT EXISTS，先 PRAGMA 预检以兼容
     已手动补过列的旧库（否则每次启动都抛 duplicate column name）。
@@ -84,7 +85,7 @@ def _migrate_storylets(conn: sqlite3.Connection) -> None:
 
     world_storylets 存世界级动态切片池（模组克隆卡与运行时动态卡同池）；
     storylet_history 记录每次变更前整行快照，供 undo_turn / undo_from 精确回档，
-    不侵入 state_diff 四分区。两表均用 CREATE IF NOT EXISTS，重复迁移幂等。
+    不侵入 state_diff 三分区。两表均用 CREATE IF NOT EXISTS，重复迁移幂等。
     """
     conn.execute(
         """
@@ -124,6 +125,47 @@ def _migrate_storylets(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_storylet_history_turn "
         "ON storylet_history(world_id, turn_num, id)"
+    )
+
+
+# ============================================
+# 迁移 12：重建 scene_notes 移除线索门禁列
+# ============================================
+
+
+def _migrate_drop_scene_clues(conn: sqlite3.Connection) -> None:
+    """重建 scene_notes 为 6 列，彻底移除 clues 与 revealed_clues。
+
+    先 PRAGMA 预检两列，均不存在时直接返回，保证新库按序迁移与重复调用幂等；
+    重建采用标准新建表、拷贝 6 列、删旧表、改名、补索引的流程，避免残留列与索引不一致。
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(scene_notes)")}
+    if "clues" not in columns and "revealed_clues" not in columns:
+        return  # 状态：已是 6 列结构，幂等跳过
+    conn.execute(
+        """
+        CREATE TABLE scene_notes_new (
+            world_id         TEXT NOT NULL,
+            scene_key        TEXT NOT NULL,
+            scene_name       TEXT NOT NULL DEFAULT '',
+            base_note        TEXT NOT NULL DEFAULT '',
+            arrival_snapshot TEXT NOT NULL DEFAULT '',
+            updated_at_turn  INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (world_id, scene_key),
+            FOREIGN KEY (world_id) REFERENCES world_state(world_id) ON DELETE CASCADE
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO scene_notes_new "
+        "(world_id, scene_key, scene_name, base_note, arrival_snapshot, updated_at_turn) "
+        "SELECT world_id, scene_key, scene_name, base_note, arrival_snapshot, updated_at_turn "
+        "FROM scene_notes"
+    )
+    conn.execute("DROP TABLE scene_notes")
+    conn.execute("ALTER TABLE scene_notes_new RENAME TO scene_notes")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_scene_notes_world ON scene_notes(world_id)"
     )
 
 
@@ -242,4 +284,7 @@ MIGRATIONS: list[Migration] = [
     # 迁移 11：world_storylets 动态切片池 + storylet_history 变更前快照日志
     # （callable，内部 CREATE IF NOT EXISTS，见文件上方 _migrate_storylets）
     _migrate_storylets,
+    # 迁移 12：scene_notes 重建移除 clues / revealed_clues 两列
+    # （callable，内部 PRAGMA 预检与重建表，见文件上方 _migrate_drop_scene_clues）
+    _migrate_drop_scene_clues,
 ]

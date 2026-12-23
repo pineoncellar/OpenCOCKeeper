@@ -3,15 +3,14 @@
 @File     :   diff.py
 @Desc     :   state_diff 原子增量 Diff 结构的构建、合并与取反（供 undo 反向撤销）
 @Note     :   结构见 docs/新存储架构.md 决策 2：
-             numeric_changes{点号路径: delta} + tags/inventory/scene_clues{键: {added, removed}}；
-             scene_clues 为第四分区（场景解锁线索），与 tags/inventory 同构，键为 scene_key
+             numeric_changes{点号路径: delta} + tags/inventory{键: {added, removed}} 三分区
 """
 
 from typing import Any, Dict, List
 
 
-# state_diff 的四个分区：数值增量 / 标签 / 背包 / 场景解锁线索
-_PARTITIONS = ("numeric_changes", "tags", "inventory", "scene_clues")
+# state_diff 的三个分区：数值增量 / 标签 / 背包
+_PARTITIONS = ("numeric_changes", "tags", "inventory")
 
 
 # ============================================
@@ -20,12 +19,12 @@ _PARTITIONS = ("numeric_changes", "tags", "inventory", "scene_clues")
 
 
 def empty_diff() -> dict:
-    """返回一份空的 state_diff 结构（四分区全空）。"""
+    """返回一份空的 state_diff 结构（三分区全空）。"""
     return {key: {} for key in _PARTITIONS}
 
 
 def is_empty(diff: dict) -> bool:
-    """判断 diff 是否没有任何变更（四个分区全空）。
+    """判断 diff 是否没有任何变更（三个分区全空）。
 
     分区键容错：外部写入的 diff 可能只有部分分区，缺失按空处理。
     """
@@ -77,22 +76,10 @@ def record_inventory_change(diff: dict, entity_id: str, item: dict, removed: boo
     _list_change(holder, item, removed)
 
 
-def record_scene_clue_change(
-    diff: dict, scene_key: str, clue_id: str, removed: bool = False
-) -> None:
-    """记录场景线索的解锁/收回；同 id 在同一 diff 内先加后删自动抵消。
-
-    只有 revealed_clues 的增量走本分区；active_scene_key / base_note / clues
-    是软状态与客观资料，不进 state_diff。
-    """
-    holder = diff["scene_clues"].setdefault(scene_key, {"added": [], "removed": []})
-    _list_change(holder, clue_id, removed)
-
-
 def merge_diff(base: dict, other: dict) -> dict:
     """把 other 并入 base，返回 base（同一轮多次工具修改时聚合）。
 
-    数值按增量累加，tags/inventory/scene_clues 走带抵消的合并，最终结构仍为最小 diff。
+    数值按增量累加，tags/inventory 走带抵消的合并，最终结构仍为最小 diff。
     分区键容错：缺失分区按空处理，避免外部写入的部分结构 diff 触发 KeyError。
     """
     for path, delta in (other.get("numeric_changes") or {}).items():
@@ -107,11 +94,6 @@ def merge_diff(base: dict, other: dict) -> dict:
             record_inventory_change(base, entity_id, item, removed=False)
         for item in holder.get("removed", []):
             record_inventory_change(base, entity_id, item, removed=True)
-    for scene_key, holder in (other.get("scene_clues") or {}).items():
-        for clue_id in holder.get("added", []):
-            record_scene_clue_change(base, scene_key, clue_id, removed=False)
-        for clue_id in holder.get("removed", []):
-            record_scene_clue_change(base, scene_key, clue_id, removed=True)
     return base
 
 
@@ -140,9 +122,4 @@ def negate_diff(diff: dict) -> dict:
             record_inventory_change(reverse, entity_id, item, removed=True)
         for item in holder.get("removed", []):
             record_inventory_change(reverse, entity_id, item, removed=False)
-    for scene_key, holder in (diff.get("scene_clues") or {}).items():
-        for clue_id in holder.get("added", []):
-            record_scene_clue_change(reverse, scene_key, clue_id, removed=True)
-        for clue_id in holder.get("removed", []):
-            record_scene_clue_change(reverse, scene_key, clue_id, removed=False)
     return reverse
