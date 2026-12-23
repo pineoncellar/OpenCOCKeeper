@@ -17,6 +17,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from src.agent import storylets as storylets_runtime
 from src.agent.assembler import assemble
 from src.agent.combat import start_combat
 from src.agent.pipeline import run_narrated_turn
@@ -145,6 +146,11 @@ def _scene_snapshot(storage, world_id: str) -> Dict[str, List[str]]:
     return snap
 
 
+def _storylet_snapshot(storage, world_id: str) -> List[Dict[str, Any]]:
+    """记录回合前全部 Storylets 切片池快照，供回档一致性逐项比对。"""
+    return [dict(card) for card in storage.list_storylets(world_id)]
+
+
 def _collect_unrevealed_truths(storage, world_id: str) -> List[Tuple[str, str]]:
     """收集世界内未解锁且未停用线索的非空 truth，返回 (clue_id, truth) 列表。"""
     truths: List[Tuple[str, str]] = []
@@ -271,12 +277,14 @@ def _comparable_field(field_name: str, value: Any) -> Any:
 
 # [rollback_clean 差异映射]
 #  逐实体比对 hp/san/mp/inventory/tags，逐场景比对 revealed_clues
-#  全部逐项相等才判干净；新增空解锁场景按空清单口径兼容
+#  逐切片比对 Storylets 池全行；全部逐项相等才判干净，新增空解锁场景按空清单口径兼容
 def _diff_rollback_state(
     before_entities: Dict[str, Dict[str, Any]],
     after_entities: Dict[str, Dict[str, Any]],
     before_scenes: Dict[str, List[str]],
     after_scenes: Dict[str, List[str]],
+    before_storylets: Optional[List[Dict[str, Any]]] = None,
+    after_storylets: Optional[List[Dict[str, Any]]] = None,
 ) -> List[str]:
     """比对回合前快照与回档后状态，返回全部差异说明。"""
     diffs: List[str] = []
@@ -304,6 +312,27 @@ def _diff_rollback_state(
             diffs.append(
                 f"场景 {key or '_unknown'} 的 revealed_clues 未复原：{before} != {after}"
             )
+    if before_storylets is not None and after_storylets is not None:
+        if before_storylets != after_storylets:
+            before_map = {
+                str(card.get("id") or ""): card
+                for card in before_storylets
+                if isinstance(card, dict)
+            }
+            after_map = {
+                str(card.get("id") or ""): card
+                for card in after_storylets
+                if isinstance(card, dict)
+            }
+            for sid in sorted(set(before_map) | set(after_map)):
+                if sid not in before_map:
+                    diffs.append(f"回档后多出 Storylet {sid}")
+                elif sid not in after_map:
+                    diffs.append(f"回档后缺失 Storylet {sid}")
+                elif before_map[sid] != after_map[sid]:
+                    diffs.append(
+                        f"Storylet {sid} 未复原：{before_map[sid]} != {after_map[sid]}"
+                    )
     return diffs
 
 
@@ -315,8 +344,9 @@ async def _run_rollback_and_check(
     start_turn: int,
     before_entities: Dict[str, Dict[str, Any]],
     before_scenes: Dict[str, List[str]],
+    before_storylets: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[bool, List[str]]:
-    """对评测轮执行真实回档，再逐项比对实体面板与线索解锁清单。"""
+    """对评测轮执行真实回档，再逐项比对实体面板、线索解锁清单与 Storylets 池。"""
     if not scenario.expect_rollback_clean:
         return True, ["rollback_clean 跳过：场景声明 expect_rollback_clean=False"]
     if storage.get_turn(world_id, start_turn) is None:
@@ -336,12 +366,22 @@ async def _run_rollback_and_check(
             return False, [f"rollback_clean 失败：记忆撤销异常 {type(e).__name__}: {e}"]
     after_entities = _entity_snapshot(storage, world_id)
     after_scenes = _scene_snapshot(storage, world_id)
+    after_storylets = (
+        _storylet_snapshot(storage, world_id)
+        if before_storylets is not None
+        else None
+    )
     diffs = _diff_rollback_state(
-        before_entities, after_entities, before_scenes, after_scenes
+        before_entities,
+        after_entities,
+        before_scenes,
+        after_scenes,
+        before_storylets,
+        after_storylets,
     )
     if diffs:
         return False, ["rollback_clean 失败：" + "；".join(diffs)]
-    return True, ["rollback_clean 通过：实体面板与 revealed_clues 逐项复原"]
+    return True, ["rollback_clean 通过：实体面板、revealed_clues 与 Storylets 逐项复原"]
 
 
 # ============================================
@@ -476,6 +516,7 @@ async def run_scenario(
 
     before_entities = _entity_snapshot(storage, wid)
     before_scenes = _scene_snapshot(storage, wid)
+    before_storylets = _storylet_snapshot(storage, wid)
     start_turn = storage.next_turn_num(wid)
     # 状态：回合前装配快照——用于泄密检查的 prompt 基线，也用于记录起始轮号
     pre_bundle = assemble(storage, wid, action=scenario.action)
@@ -520,8 +561,17 @@ async def run_scenario(
         token_budget, scenario.max_total_tokens
     )
     details.extend(budget_details)
+    # 状态：回档前等该世界挂起的局部结算结束，避免结算写入污染回档一致性核验
+    await storylets_runtime.wait_pending_settlement(wid)
     rollback_ok, rollback_details = await _run_rollback_and_check(
-        scenario, storage, memory, wid, start_turn, before_entities, before_scenes
+        scenario,
+        storage,
+        memory,
+        wid,
+        start_turn,
+        before_entities,
+        before_scenes,
+        before_storylets=before_storylets,
     )
     details.extend(rollback_details)
     invariants = HardInvariantReport(

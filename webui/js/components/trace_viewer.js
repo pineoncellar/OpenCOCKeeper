@@ -359,6 +359,14 @@ class TraceViewer {
                     // 状态：档案官中间态（建档/核验/快查进行中）——让 30~90s 等待可见
                     this._renderArchivistProgress(event);
                     break;
+                case 'storylets_routed':
+                    // 状态：切片路由结果（扫描张数 / 命中 id / 耗时）
+                    this._renderStoryletsRouted(event);
+                    break;
+                case 'storylets_updated':
+                    // 状态：切片局部结算或周期维护结果（阶段 / 生效与跳过明细）
+                    this._renderStoryletsUpdated(event);
+                    break;
             }
         }
 
@@ -520,6 +528,43 @@ class TraceViewer {
         const node = document.createElement('div');
         node.className = 'chain-node archivist';
         node.textContent = `档案官[${data.stage || '?'}] — ${data.message || ''}`;
+        this.chainEl.appendChild(node);
+        this.chainNodes.push(node);
+    }
+
+    _renderStoryletsRouted(event) {
+        const data = event.data || {};
+        const matched = Array.isArray(data.matched_ids) ? data.matched_ids : [];
+        const matchedText = matched.length ? matched.join(', ') : '无命中';
+        const node = document.createElement('div');
+        node.className = 'chain-node storylets-routed';
+        node.textContent =
+            `切片路由 — 扫描 ${data.scanned_count || 0} 张，命中 [${matchedText}]，` +
+            `耗时 ${data.duration_ms || 0}ms`;
+        this.chainEl.appendChild(node);
+        this.chainNodes.push(node);
+    }
+
+    _renderStoryletsUpdated(event) {
+        const data = event.data || {};
+        const phase = data.phase === 'maintain' ? 'maintain' : 'settle';
+        const applied = Array.isArray(data.applied) ? data.applied : [];
+        const skipped = Array.isArray(data.skipped) ? data.skipped : [];
+        const fmtItems = (items) => {
+            if (!items.length) return '无';
+            return items.map(item => {
+                const op = (item && item.op) || '?';
+                const id = (item && item.id) || '';
+                const reason = item && item.reason ? `(${item.reason})` : '';
+                return `${op}:${id}${reason}`;
+            }).join('、');
+        };
+        const node = document.createElement('div');
+        node.className = 'chain-node storylets-updated';
+        node.innerHTML =
+            `<span class="chain-tag">切片更新[${this._escapeHtml(phase)}]</span> ` +
+            `应用: ${this._escapeHtml(fmtItems(applied))}；` +
+            `跳过: ${this._escapeHtml(fmtItems(skipped))}`;
         this.chainEl.appendChild(node);
         this.chainNodes.push(node);
     }

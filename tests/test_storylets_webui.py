@@ -1,0 +1,288 @@
+# -*- coding: utf-8 -*-
+"""
+@File     :   test_storylets_webui.py
+@Desc     :   步骤 4 WebUI Storylets 可视化与 Eval Harness 回归集成测试
+@Note     :   覆盖世界摘要计数、世界详情切片、筛选端点与路由注册、前端渲染结构标记，
+              以及 Eval Harness 回档一致性对 Storylets 池的快照比对；全部走临时库
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from src.eval.harness import (
+    GoldenScenario,
+    _run_rollback_and_check,
+    _storylet_snapshot,
+)
+from src.webui.db_inspector import (
+    api_get_world,
+    api_list_storylets,
+    api_list_worlds,
+)
+from src.webui.server import create_app
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+CARDS = [
+    {
+        "id": "s_visit",
+        "title": "拜访事务所",
+        "when": "玩家决定前往事务所调查",
+        "content": "事务所门廊的铜牌已经发绿。",
+        "repeatable": False,
+    },
+    {
+        "id": "s_rumor",
+        "title": "街头传闻",
+        "when": "玩家在酒馆打听消息",
+        "content": "酒保压低声音说起码头失踪案。",
+        "repeatable": True,
+    },
+]
+
+
+class _Req:
+    """极简 aiohttp.request 桩：提供处理器实际读取的三个属性。"""
+
+    def __init__(self, storage, *, query=None, match_info=None):
+        self.app = {"storage": storage}
+        self.query = query or {}
+        self.match_info = match_info or {}
+
+
+async def _json(resp) -> dict:
+    return json.loads(resp.body.decode("utf-8"))
+
+
+# ====================================================================
+# WebUI REST 端点
+# ====================================================================
+
+
+async def test_api_list_worlds_includes_storylet_counts(storage, world_id):
+    storage.seed_storylets(world_id, CARDS, turn_num=0)
+    storage.apply_storylet_patches(
+        world_id, 1, [{"op": "consume", "id": "s_visit"}]
+    )
+    data = await _json(await api_list_worlds(_Req(storage)))
+    item = next(w for w in data["worlds"] if w["world_id"] == world_id)
+    assert item["storylet_active_count"] == 1
+    assert item["storylet_total_count"] == 2
+
+
+async def test_api_get_world_includes_storylets(storage, world_id):
+    storage.seed_storylets(world_id, CARDS, turn_num=0)
+    data = await _json(await api_get_world(_Req(storage, match_info={"id": world_id})))
+    storylets = data["world"]["storylets"]
+    assert [s["id"] for s in storylets] == ["s_rumor", "s_visit"]
+    assert storylets[0]["repeatable"] is True
+
+
+async def test_api_list_storylets_filters_by_status(storage, world_id):
+    storage.seed_storylets(world_id, CARDS, turn_num=0)
+    storage.apply_storylet_patches(
+        world_id, 1, [{"op": "consume", "id": "s_visit"}]
+    )
+    all_data = await _json(
+        await api_list_storylets(_Req(storage, match_info={"id": world_id}))
+    )
+    assert len(all_data["storylets"]) == 2
+    active_data = await _json(
+        await api_list_storylets(
+            _Req(
+                storage,
+                query={"status": "active"},
+                match_info={"id": world_id},
+            )
+        )
+    )
+    assert [s["id"] for s in active_data["storylets"]] == ["s_rumor"]
+    consumed_data = await _json(
+        await api_list_storylets(
+            _Req(
+                storage,
+                query={"status": "consumed"},
+                match_info={"id": world_id},
+            )
+        )
+    )
+    assert [s["id"] for s in consumed_data["storylets"]] == ["s_visit"]
+
+
+async def test_api_list_storylets_missing_world_returns_404(storage):
+    resp = await api_list_storylets(
+        _Req(storage, match_info={"id": "world_900_missing_storylets"})
+    )
+    assert resp.status == 404
+    data = await _json(resp)
+    assert data["error"]["code"] == "WorldNotFound"
+
+
+async def test_api_list_storylets_invalid_status_returns_400(storage, world_id):
+    resp = await api_list_storylets(
+        _Req(storage, query={"status": "bogus"}, match_info={"id": world_id})
+    )
+    assert resp.status == 400
+
+
+def test_server_registers_storylets_route(storage):
+    app = create_app(storage=storage)
+    canonical_paths = {
+        getattr(route.resource, "canonical", "") for route in app.router.routes()
+    }
+    assert "/api/worlds/{id}/storylets" in canonical_paths
+
+
+# ====================================================================
+# 前端渲染结构
+# ====================================================================
+
+
+def test_state_inspector_renders_storylets_panel():
+    source = (PROJECT_ROOT / "webui/js/components/state_inspector.js").read_text(
+        encoding="utf-8"
+    )
+    for token in (
+        "Storylets 切片池",
+        "active ${counts.active}",
+        "consumed ${counts.consumed}",
+        "retired ${counts.retired}",
+        "全部",
+        "活跃",
+        "已消费",
+        "已作废",
+        "/storylets",
+        "?status=",
+        "storylet-card",
+        "WHEN",
+        "可重复",
+        "一次性",
+        "模组",
+        "动态",
+        "storylet-content-text",
+    ):
+        assert token in source, f"state_inspector.js 缺少渲染标记: {token}"
+
+
+def test_trace_viewer_renders_storylets_events():
+    source = (PROJECT_ROOT / "webui/js/components/trace_viewer.js").read_text(
+        encoding="utf-8"
+    )
+    for token in (
+        "case 'storylets_routed'",
+        "case 'storylets_updated'",
+        "_renderStoryletsRouted",
+        "_renderStoryletsUpdated",
+        "scanned_count",
+        "matched_ids",
+        "duration_ms",
+        "phase",
+        "applied",
+        "skipped",
+    ):
+        assert token in source, f"trace_viewer.js 缺少事件渲染标记: {token}"
+
+
+def test_storylets_styles_present():
+    source = (PROJECT_ROOT / "webui/css/style.css").read_text(encoding="utf-8")
+    for token in (
+        ".storylet-card",
+        ".storylet-badge",
+        ".storylet-when",
+        ".storylet-content-text",
+        ".chain-node.storylets-routed",
+        ".chain-node.storylets-updated",
+    ):
+        assert token in source, f"style.css 缺少切片样式: {token}"
+
+
+# ====================================================================
+# Eval Harness 回档一致性
+# ====================================================================
+
+
+async def test_eval_harness_rollback_restores_storylets(storage, world_id):
+    storage.seed_storylets(world_id, CARDS, turn_num=0)
+    before_storylets = _storylet_snapshot(storage, world_id)
+    storage.append_turn(
+        world_id,
+        turn_num=1,
+        context_data={"user": "调查员推门进入事务所"},
+        state_diff={},
+    )
+    storage.apply_storylet_patches(
+        world_id,
+        1,
+        [
+            {"op": "consume", "id": "s_visit"},
+            {"op": "update", "id": "s_rumor", "content": "旧传闻已过时。"},
+        ],
+    )
+    scenario = GoldenScenario(
+        name="storylets_rollback_clean",
+        description="回档后 Storylets 池恢复回合前状态",
+        action="调查员推门进入事务所",
+    )
+    ok, details = await _run_rollback_and_check(
+        scenario,
+        storage,
+        None,
+        world_id,
+        1,
+        {},
+        {},
+        before_storylets=before_storylets,
+    )
+    assert ok is True, details
+    assert storage.get_storylet(world_id, "s_visit")["status"] == "active"
+    assert (
+        storage.get_storylet(world_id, "s_rumor")["content"]
+        == "酒保压低声音说起码头失踪案。"
+    )
+
+
+async def test_eval_harness_rollback_detects_storylet_residual(
+    storage, world_id, monkeypatch
+):
+    storage.seed_storylets(world_id, CARDS, turn_num=0)
+    before_storylets = _storylet_snapshot(storage, world_id)
+    storage.append_turn(
+        world_id,
+        turn_num=1,
+        context_data={"user": "调查员推门进入事务所"},
+        state_diff={},
+    )
+    storage.apply_storylet_patches(
+        world_id, 1, [{"op": "consume", "id": "s_visit"}]
+    )
+    original_undo_from = storage.undo_from
+
+    def _residual_undo(world, turn_num):
+        result = original_undo_from(world, turn_num)
+        if world == world_id:
+            # 状态：回档后故意留下切片状态差异，验证逐项比对能捕获
+            storage.apply_storylet_patches(
+                world, turn_num, [{"op": "retire", "id": "s_visit"}]
+            )
+        return result
+
+    monkeypatch.setattr(storage, "undo_from", _residual_undo)
+    scenario = GoldenScenario(
+        name="storylets_rollback_residual",
+        description="回档后 Storylets 残留差异必须判失败",
+        action="调查员推门进入事务所",
+    )
+    ok, details = await _run_rollback_and_check(
+        scenario,
+        storage,
+        None,
+        world_id,
+        1,
+        {},
+        {},
+        before_storylets=before_storylets,
+    )
+    assert ok is False
+    assert any("Storylet" in detail for detail in details)

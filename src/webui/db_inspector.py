@@ -61,6 +61,7 @@ async def api_list_worlds(request: web.Request) -> web.Response:
         w_id = w["world_id"]
         entities = storage.get_entities(w_id)
         notes = storage.list_scene_notes(w_id)
+        storylets = storage.list_storylets(w_id)
         active = w.get("active_scene_key") or ""
         current = next((n for n in notes if n["scene_key"] == active), None)
         result.append(
@@ -77,6 +78,11 @@ async def api_list_worlds(request: web.Request) -> web.Response:
                 "scene_name": (current or {}).get("scene_name", ""),
                 "scene_count": len(notes),
                 "scene_note": ((current or {}).get("base_note") or "")[:120],
+                # 动态 Storylets（迁移 11）：活跃切片数与池总量
+                "storylet_active_count": sum(
+                    1 for s in storylets if s.get("status") == "active"
+                ),
+                "storylet_total_count": len(storylets),
             }
         )
     return web.json_response({"worlds": result})
@@ -93,7 +99,21 @@ async def api_get_world(request: web.Request) -> web.Response:
     world["recent_summary"] = _turn_summary(recent[-1]) if recent else None
     # 全量场景手记（含门禁与解锁进度），供数据剖析器查看
     world["scene_notes"] = storage.list_scene_notes(w_id)
+    world["storylets"] = storage.list_storylets(w_id)
     return web.json_response({"world": world})
+
+
+async def api_list_storylets(request: web.Request) -> web.Response:
+    """列出某世界 Storylets 切片池，支持 ?status=active|consumed|retired 筛选。"""
+    storage = _storage(request)
+    w_id = request.match_info["id"]
+    if storage.get_world(w_id) is None:
+        return _err(404, "WorldNotFound", f"世界不存在: {w_id}")
+    status = request.query.get("status") or None
+    if status is not None and status not in ("active", "consumed", "retired"):
+        return _err(400, "BadRequest", "status 仅支持 active / consumed / retired")
+    storylets = storage.list_storylets(w_id, status=status)
+    return web.json_response({"world_id": w_id, "storylets": storylets})
 
 
 # ====================================================================

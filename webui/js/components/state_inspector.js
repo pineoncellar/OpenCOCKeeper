@@ -12,6 +12,9 @@ class StateInspector {
         this.detailEl = null;
         this.statusEl = null;
         this.currentWorld = null;
+        this.storylets = [];
+        this.storyletFilter = 'all';
+        this.storyletCounts = { active: 0, consumed: 0, retired: 0 };
     }
 
     init() {
@@ -102,14 +105,18 @@ class StateInspector {
         try {
             // 状态：先并行加载快速数据（世界 + 实体 + 轮次），记忆后台异步加载，
             // 避免真实 embedding 端点阻塞主面板渲染
-            const [world, entities, turns] = await Promise.all([
+            const [world, entities, turns, storylets] = await Promise.all([
                 api.get(`/api/worlds/${encodeURIComponent(worldId)}`),
                 api.get(`/api/worlds/${encodeURIComponent(worldId)}/entities`),
                 api.get(`/api/worlds/${encodeURIComponent(worldId)}/turns`),
+                api.get(`/api/worlds/${encodeURIComponent(worldId)}/storylets`),
             ]);
             this.worldDetail = world.world;
             this.entities = entities.entities || [];
             this.turns = turns.turns || [];
+            this.storylets = storylets.storylets || [];
+            this.storyletFilter = 'all';
+            this._recomputeStoryletCounts();
             this.memories = [];
             this._renderDetail();
             this._setStatus(`世界 ${worldId} 已加载`);
@@ -164,14 +171,106 @@ class StateInspector {
                 </div>
                 <div class="inspector-recap"><label>前情提要</label><p>${this._esc(recapShort)}</p></div>
             </div>
+            ${this._renderStorylets()}
             ${this._renderEntities()}
             ${this._renderTurns()}
             ${this._renderMemories()}`;
 
-        // 状态：事件绑定（删除/记忆检索/回档）必须在 HTML 渲染后挂载
+        // 状态：事件绑定（删除/记忆检索/回档/切片筛选）必须在 HTML 渲染后挂载
         this.detailEl.querySelector('#btn-delete-world').addEventListener('click', () => this._deleteWorld());
         this._bindMemorySearch();
         this._bindRollbacks();
+        this._bindStoryletFilters();
+    }
+
+    _recomputeStoryletCounts() {
+        const counts = { active: 0, consumed: 0, retired: 0 };
+        for (const s of this.storylets || []) {
+            if (counts[s.status] !== undefined) counts[s.status]++;
+        }
+        this.storyletCounts = counts;
+    }
+
+    _renderStorylets() {
+        const counts = this.storyletCounts || { active: 0, consumed: 0, retired: 0 };
+        const filter = this.storyletFilter || 'all';
+        const filters = [
+            ['all', '全部'],
+            ['active', '活跃'],
+            ['consumed', '已消费'],
+            ['retired', '已作废'],
+        ].map(([key, label]) => (
+            `<button class="inspector-btn storylet-filter${filter === key ? ' active' : ''}" ` +
+            `data-status="${key}">${label}</button>`
+        )).join('');
+        const cards = (this.storylets || []).map(s => this._renderStoryletCard(s)).join('');
+        return `
+            <div class="inspector-section" id="storylet-section">
+                <h3 class="panel-title">Storylets 切片池 (${counts.active + counts.consumed + counts.retired})</h3>
+                <div class="storylet-toolbar">
+                    <div class="storylet-counts">
+                        <span class="storylet-count active">active ${counts.active}</span>
+                        <span class="storylet-count consumed">consumed ${counts.consumed}</span>
+                        <span class="storylet-count retired">retired ${counts.retired}</span>
+                    </div>
+                    <div class="storylet-filters">${filters}</div>
+                </div>
+                <div class="storylet-list">${cards || '<p class="inspector-empty">暂无切片</p>'}</div>
+            </div>`;
+    }
+
+    _renderStoryletCard(s) {
+        const status = s.status || 'active';
+        const source = s.source === 'dynamic' ? '动态' : '模组';
+        const trigger = s.repeatable ? '可重复' : '一次性';
+        const content = s.content || '';
+        return `
+            <div class="storylet-card status-${this._esc(status)}">
+                <div class="storylet-card-head">
+                    <span class="storylet-title">${this._esc(s.title || '(无标题)')}</span>
+                    <span class="storylet-id">${this._esc(s.id || '')}</span>
+                    <span class="storylet-badge status-${this._esc(status)}">${this._esc(status)}</span>
+                    <span class="storylet-badge source">${source}</span>
+                    <span class="storylet-badge trigger">${trigger}</span>
+                </div>
+                <div class="storylet-when">
+                    <label>WHEN</label>
+                    <span>${this._esc(s.when_cond || '')}</span>
+                </div>
+                <details class="storylet-content" open>
+                    <summary>正文</summary>
+                    <div class="storylet-content-text">${this._esc(content)}</div>
+                </details>
+            </div>`;
+    }
+
+    _bindStoryletFilters() {
+        this.detailEl.querySelectorAll('.storylet-filter').forEach(btn => {
+            btn.addEventListener('click', () => this._loadStorylets(btn.dataset.status));
+        });
+    }
+
+    async _loadStorylets(status) {
+        if (this.currentWorld === null) return;
+        const filter = status || 'all';
+        this.storyletFilter = filter;
+        const suffix = filter === 'all' ? '' : `?status=${encodeURIComponent(filter)}`;
+        try {
+            const data = await api.get(
+                `/api/worlds/${encodeURIComponent(this.currentWorld)}/storylets${suffix}`
+            );
+            this.storylets = data.storylets || [];
+            if (filter === 'all') this._recomputeStoryletCounts();
+            const section = this.detailEl ? this.detailEl.querySelector('#storylet-section') : null;
+            if (section) {
+                const wrapper = document.createElement('div');
+                wrapper.innerHTML = this._renderStorylets();
+                section.replaceWith(wrapper.firstElementChild);
+                this._bindStoryletFilters();
+            }
+        } catch (e) {
+            this._setStatus(`Storylets 加载失败: ${e.message}`, 'error');
+        }
     }
 
     _renderEntities() {

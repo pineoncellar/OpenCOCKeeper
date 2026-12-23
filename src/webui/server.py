@@ -43,6 +43,7 @@ from .db_inspector import (
     api_get_turn,
     api_get_world,
     api_list_entities,
+    api_list_storylets,
     api_list_turns,
     api_list_worlds,
     api_rollback,
@@ -174,6 +175,7 @@ def create_app(
     app.router.add_get("/api/worlds", api_list_worlds)
     app.router.add_get("/api/worlds/{id}", api_get_world)
     app.router.add_get("/api/worlds/{id}/entities", api_list_entities)
+    app.router.add_get("/api/worlds/{id}/storylets", api_list_storylets)
     app.router.add_get("/api/worlds/{id}/turns", api_list_turns)
     app.router.add_get("/api/worlds/{id}/turns/{num}", api_get_turn)
     app.router.add_get("/api/worlds/{id}/memories", api_search_memories)
