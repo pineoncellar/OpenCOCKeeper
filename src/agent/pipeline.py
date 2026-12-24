@@ -326,14 +326,14 @@ async def run_narrated_turn(
         assistant=narration,
         directive=directive.narrative_directive,
     )
-    # 状态：常规回合落库后异步局部结算命中切片，不阻塞本轮交付
-    if directive.matched_storylets:
+    # 状态：常规回合落库后仅对主 Agent 实际翻开的切片做局部结算，未翻卡零调度跳过
+    if directive.opened_storylets:
         try:
             storylets_runtime.schedule_storylet_settlement(
                 storage,
                 world_id,
                 directive.turn_num,
-                directive.matched_storylets,
+                directive.opened_storylets,
                 directive.narrative_directive,
                 state_diff=directive.state_changes,
                 llm=llm if llm is not None else getattr(director, "_llm", None),

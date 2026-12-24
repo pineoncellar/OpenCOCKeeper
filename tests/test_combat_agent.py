@@ -311,7 +311,7 @@ def test_combat_prompt_exposes_lethal_buffer_contract():
     from src.core.prompts import get_prompt
 
     assert "叙事与体验 > 死板规则" in get_prompt("director.system")
-    assert "不再强制一律停在门前" in get_prompt("tools.switch_scene")
+    assert "渐进披露" in get_prompt("director.system")
     combat_system = get_prompt("combat.system")
     assert "dry_run=true" in combat_system
     assert "override_hp_loss" in combat_system

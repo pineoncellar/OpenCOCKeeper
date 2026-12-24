@@ -28,6 +28,9 @@ logger = get_logger(__name__)
 # 终局快照标记：写入 RAG 的核心锚点，供检索"结局/后日谈"命中
 ENDING_TAG = "__ENDING__"
 
+# 内部非公开上下文字段：仅存导演决策与回档快照，绝不送入事件提炼与 recap 链路
+_INTERNAL_CONTEXT_KEYS = frozenset({"hidden_notes", "prev_scene_state"})
+
 
 def compose_ending_snapshot(recap: str, ending_type: str, narration: str) -> str:
     """拼装终局快照正文：最终全盘 Recap + 结局类型 + 终局演播文本三合一。
@@ -457,7 +460,7 @@ def _render_turn(turn: dict) -> str:
         if ctx.get("location"):
             lines.append(f"地点: {ctx['location']}")
         for key, value in ctx.items():
-            if key == "location":
+            if key == "location" or key in _INTERNAL_CONTEXT_KEYS:
                 continue
             if isinstance(value, (dict, list)):
                 value = json.dumps(value, ensure_ascii=False)

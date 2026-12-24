@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 
 import pytest
@@ -196,6 +197,73 @@ async def test_worker_trigger_world_idle_ignored(storage, world_id, fake_llm):
     worker.trigger_world(world_id)
     await asyncio.sleep(0)
     assert _unsolidified_count(storage, world_id) == 3  # 状态：未固化
+
+
+# ============================================
+# Storylets 周期维护：隐性后果透传
+# ============================================
+
+
+async def test_worker_maintain_receives_hidden_notes_and_scope(
+    storage, world_id, fake_llm
+):
+    """固化后的周期维护须收到本轮 hidden_notes，并透传模型新增卡片的 scope。"""
+    storage.seed_storylets(
+        world_id,
+        [
+            {
+                "id": "s_base",
+                "scope": "玛丽家",
+                "title": "窗边低语",
+                "when": "玩家靠近玛丽家窗下",
+                "content": "窗内人影压低声音交谈。",
+                "repeatable": True,
+            }
+        ],
+        turn_num=0,
+    )
+    storage.append_turn(
+        world_id,
+        turn_num=1,
+        context_data={
+            "user": "我趴在窗外偷看",
+            "assistant": "窗帘猛地合上。",
+            "hidden_notes": "玛丽在窗后撞见偷窥并暗中记仇。",
+        },
+        state_diff={},
+    )
+    captured = {}
+
+    def standard(messages):
+        system = messages[0]["content"]
+        if "周期维护器" not in system:
+            return "fake-ok"
+        captured["prompt"] = messages[-1]["content"]
+        return json.dumps(
+            {
+                "patches": [
+                    {
+                        "op": "add",
+                        "id": "s_mary_grudge",
+                        "scope": "玛丽家",
+                        "title": "玛丽暗中记仇",
+                        "when": "再次见到玛丽或试图潜入玛丽家时",
+                        "content": "玛丽已记下偷窥者的形貌，遇人会先起戒备。",
+                        "repeatable": False,
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+
+    fake_llm.set_response("standard", standard)
+    worker = _make_worker(storage, min_turns=1)
+    await worker._process_pending()
+    assert "玛丽在窗后撞见偷窥并暗中记仇" in captured["prompt"]
+    assert "【玛丽家】" in captured["prompt"]
+    card = storage.get_storylet(world_id, "s_mary_grudge")
+    assert card is not None
+    assert card["scope"] == "玛丽家" and card["source"] == "dynamic"
 
 
 # ============================================

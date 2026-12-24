@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
 @File     :   storylets.py
-@Desc     :   档案官（Archivist）Storylets 运行时服务：回合前轻量路由、回合后异步局部结算与周期全局维护
-@Note     :   空池零 LLM 快路径；路由 / 结算 / 维护异常一律只记 warning 并优雅降级，绝不阻断主回合或主记忆固化；
-             同一世界结算任务登记至 _PENDING_SETTLE 串行执行，路由前短暂等待避免读写竞态；
+@Desc     :   档案官（Archivist）Storylets 运行时服务：回合后异步局部结算与周期全局维护
+@Note     :   空翻卡零 LLM 快路径；结算 / 维护异常一律只记 warning 并优雅降级，绝不阻断主回合或主记忆固化；
+             同一世界结算任务登记至 _PENDING_SETTLE 串行执行，维护前短暂等待避免读写竞态；
              动态变更一律经受控 Patch 写入 SQLite 并留快照日志，可随回档精确复原
 """
 
@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-import time
 from typing import Any, Dict, List, Optional
 
 from src.core.config import get_settings
@@ -20,7 +19,6 @@ from src.core.log import get_logger
 from src.core.prompts import get_prompt
 from src.webui.trace_engine import (
     get_trace_bus,
-    make_storylets_routed_event,
     make_storylets_updated_event,
 )
 
@@ -28,6 +26,9 @@ logger = get_logger(__name__)
 
 # 同一世界的后台局部结算任务注册表：新任务串行等待前序任务完成
 _PENDING_SETTLE: Dict[str, asyncio.Task] = {}
+
+# wait_pending_settlement 的缺省哨兵：未传 timeout 时读配置，显式传 None 表示无限等待
+_WAIT_TIMEOUT_UNSET: object = object()
 
 
 # ============================================
@@ -142,69 +143,57 @@ def _world_snapshot(storage, world_id: str) -> Dict[str, Any]:
     return world if isinstance(world, dict) else {}
 
 
-def _scene_excerpt(storage, world_id: str, world: Dict[str, Any]) -> str:
-    """渲染当前场景摘要（场景名 + 手记底稿截断），供路由判断语义。"""
-    key = str(world.get("active_scene_key") or "").strip()
-    if not key:
-        return "（暂无场景）"
-    try:
-        note = storage.get_scene_note(world_id, key)
-    except Exception:  # noqa: BLE001
-        note = None
-    if not note:
-        return key
-    name = str(note.get("scene_name") or key).strip() or key
-    base = str(note.get("base_note") or "").strip()
-    if base:
-        return f"{name}\n{base[:300]}"
-    return name
-
-
-def _render_flags(world: Dict[str, Any]) -> str:
-    """渲染简要世界标志：当前阶段 + 扁平键值。"""
-    lines: List[str] = []
-    phase = str(world.get("game_phase") or "").strip()
-    if phase:
-        lines.append(f"当前阶段：{phase}")
-    flags = world.get("global_flags") or {}
-    if isinstance(flags, dict):
-        lines.extend(f"{k}={v}" for k, v in flags.items())
-    return "\n".join(lines) or "（暂无）"
-
-
 def _render_cards(cards: List[Dict[str, Any]], *, include_content: bool = False) -> str:
-    """渲染切片清单：路由只给 id + title + when，结算/维护附正文与触发类型。"""
-    lines: List[str] = []
+    """渲染切片清单：按 scope 分组；结算/维护附正文与触发类型。"""
+    groups: Dict[str, List[Dict[str, Any]]] = {}
     for card in cards or []:
         if not isinstance(card, dict):
             continue
-        sid = str(card.get("id") or "").strip()
-        title = str(card.get("title") or "").strip() or "（无标题）"
-        when = str(card.get("when_cond") or card.get("when") or "").strip()
-        line = f"- [{sid}] {title}｜when: {when}"
-        if include_content:
-            content = str(card.get("content") or "").strip()
-            trigger = "可重复" if card.get("repeatable") else "一次性"
-            line += f"\n  触发类型：{trigger}\n  内容：{content or '（空）'}"
-        lines.append(line)
+        scope = str(card.get("scope") or "").strip() or "全局"
+        groups.setdefault(scope, []).append(card)
+    lines: List[str] = []
+    for scope, items in groups.items():
+        lines.append(f"【{scope}】")
+        for card in items:
+            sid = str(card.get("id") or "").strip()
+            title = str(card.get("title") or "").strip() or "（无标题）"
+            when = str(card.get("when_cond") or card.get("when") or "").strip()
+            line = f"- [{sid}] {title}｜when: {when}"
+            if include_content:
+                content = str(card.get("content") or "").strip()
+                trigger = "可重复" if card.get("repeatable") else "一次性"
+                line += f"\n  触发类型：{trigger}\n  内容：{content or '（空）'}"
+            lines.append(line)
     return "\n".join(lines) or "（无）"
 
 
-def _render_recent(recent: List[Dict[str, Any]]) -> str:
-    """把近程轮次渲染为对话摘要文本；无对话内容返回空串。"""
+def _render_recent_with_hidden(recent: List[Dict[str, Any]]) -> str:
+    """渲染近程对话并稳定提取隐性后果与导演裁决摘要；无内容返回空串。"""
     parts: List[str] = []
     for turn in recent or []:
         if not isinstance(turn, dict):
             continue
         cd = turn.get("context_data") or {}
-        user = cd.get("user")
-        assistant = cd.get("assistant")
-        if not user and not assistant:
+        if not isinstance(cd, dict):
+            continue
+        label = turn.get("turn_num", "?")
+        user = str(cd.get("user") or "").strip()
+        assistant = str(cd.get("assistant") or "").strip()
+        hidden = str(cd.get("hidden_notes") or "").strip()
+        directive = str(cd.get("directive") or "").strip()
+        if not (user or assistant or hidden or directive):
             continue
         if user:
-            parts.append(f"第 {turn.get('turn_num', '?')} 轮 玩家：{user}")
+            parts.append(f"第 {label} 轮 玩家：{user}")
         if assistant:
             parts.append(f"守秘人：{assistant}")
+        # 状态：本轮即使只有隐性后果也单独送达，供维护模型承接未来钩子
+        if hidden:
+            parts.append(f"第 {label} 轮 隐性后果（未告知玩家）：{hidden}")
+        if directive:
+            if len(directive) > 400:
+                directive = directive[:400] + "..."
+            parts.append(f"第 {label} 轮 导演裁决摘要：{directive}")
     return "\n".join(parts)
 
 
@@ -248,28 +237,36 @@ def _on_settle_done(world_id: str, task: asyncio.Task) -> None:
 
 
 async def wait_pending_settlement(
-    world_id: str, timeout: Optional[float] = None
+    world_id: str, timeout: Any = _WAIT_TIMEOUT_UNSET
 ) -> None:
-    """等待该世界后台局部结算完成；超时或异常仅记日志，绝不阻塞主链路。"""
+    """等待该世界后台局部结算完成；缺省按配置限时，显式 timeout=None 无限等待。"""
     task = _PENDING_SETTLE.get(world_id)
     if task is None or task.done():
         return
-    if timeout is None:
+    if timeout is _WAIT_TIMEOUT_UNSET:
         try:
             timeout = float(_cfg("settle_wait_timeout", 1.5))
         except (TypeError, ValueError):
             timeout = 1.5
-    if timeout <= 0:
-        return
+    if timeout is not None:
+        try:
+            timeout = float(timeout)
+        except (TypeError, ValueError):
+            timeout = 1.5
+        if timeout <= 0:
+            return
     try:
-        await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        if timeout is None:
+            await asyncio.shield(task)
+        else:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
     except asyncio.TimeoutError:
         logger.debug(
-            "Storylet 局部结算未在 %.2fs 内完成，放行本轮路由 world=%s",
+            "Storylet 局部结算未在 %.2fs 内完成，放行本轮装配 world=%s",
             timeout, world_id,
         )
     except asyncio.CancelledError:
-        # 状态：前序结算任务被取消时不影响当前路由；当前任务自身取消则继续传播
+        # 状态：前序结算任务被取消时不影响当前回合；当前任务自身取消则继续传播
         current = asyncio.current_task()
         if current is not None and current.cancelled():
             raise
@@ -300,120 +297,6 @@ async def cancel_pending_settlement(world_id: str) -> None:
 
 
 # ============================================
-# 回合前轻量路由
-# ============================================
-
-
-async def route_storylets(
-    storage,
-    world_id: str,
-    action: str,
-    *,
-    llm: Optional[Any] = None,
-    tier: Optional[str] = None,
-    turn_num: int = 0,
-) -> List[Dict[str, Any]]:
-    """回合前轻量路由：返回本轮命中的活跃切片（最多 3 张）。
-
-    空池直接返回空列表且零 LLM 调用；任何异常只记 warning 并降级为空列表，
-    绝不阻断主回合。命中结果附挂到装配器 L4 与 NarrativeDirective。
-    """
-    try:
-        # 状态：路由前短暂等待同一世界的后台结算，避免刚消费/改写的卡片被重复命中
-        await wait_pending_settlement(world_id)
-        active = storage.list_storylets(world_id, status="active")
-        if not active:
-            return []  # 状态：空池快路径，零 LLM 调用
-        llm_fn = _resolve_llm(llm)
-        if llm_fn is None:
-            logger.warning(
-                "Storylet 路由缺少 LLM 入口 world=%s turn=%s，降级为空命中",
-                world_id, turn_num,
-            )
-            return []
-        active_by_id = {
-            str(card.get("id")): card
-            for card in active
-            if isinstance(card, dict) and card.get("id")
-        }
-        world = _world_snapshot(storage, world_id)
-        messages = [
-            {"role": "system", "content": get_prompt("storylets.router_system")},
-            {
-                "role": "user",
-                "content": get_prompt(
-                    "storylets.router_user",
-                    scene=_scene_excerpt(storage, world_id, world),
-                    flags=_render_flags(world),
-                    action=action or "",
-                    cards=_render_cards(active),
-                ),
-            },
-        ]
-        router_tier = str(tier or _cfg("router_tier", "fast"))
-        try:
-            temperature = float(_cfg("router_temperature", 0.1))
-        except (TypeError, ValueError):
-            temperature = 0.1
-        started = time.perf_counter()
-        result = await _invoke_llm(
-            llm_fn,
-            router_tier,
-            messages,
-            temperature=temperature,
-            world_id=world_id,
-            turn_num=turn_num,
-        )
-        duration_ms = int((time.perf_counter() - started) * 1000)
-        text = _extract_text(result)
-        if text is None:
-            logger.warning(
-                "Storylet 路由 LLM 失败 world=%s turn=%s，降级为空命中",
-                world_id, turn_num,
-            )
-            return []
-        data = _load_json(text)
-        if isinstance(data, dict):
-            raw_ids = data.get("matched_ids")
-        elif isinstance(data, list):
-            raw_ids = data
-        else:
-            raw_ids = None
-        if not isinstance(raw_ids, list):
-            logger.warning(
-                "Storylet 路由输出无法解析 world=%s turn=%s: %r",
-                world_id, turn_num, (text or "")[:120],
-            )
-            return []
-        matched: List[Dict[str, Any]] = []
-        seen = set()
-        for raw_id in raw_ids:
-            sid = str(raw_id or "").strip()
-            if not sid or sid in seen or sid not in active_by_id:
-                continue  # 状态：非活跃池内的 id 一律丢弃，防模型幻觉
-            seen.add(sid)
-            matched.append(active_by_id[sid])
-            if len(matched) >= 3:
-                break
-        await get_trace_bus().publish(
-            make_storylets_routed_event(
-                [str(card.get("id")) for card in matched],
-                scanned_count=len(active),
-                duration_ms=duration_ms,
-                world_id=world_id,
-                turn_num=int(turn_num or 0),
-            )
-        )
-        return matched
-    except Exception as e:  # noqa: BLE001  路由失败绝不阻断主回合
-        logger.warning(
-            "Storylet 路由异常已降级 world=%s turn=%s: %s",
-            world_id, turn_num, e,
-        )
-        return []
-
-
-# ============================================
 # 回合后局部结算
 # ============================================
 
@@ -422,24 +305,24 @@ async def settle_storylets(
     storage,
     world_id: str,
     turn_num: int,
-    matched_cards: List[Dict[str, Any]],
+    opened_cards: List[Dict[str, Any]],
     directive_text: str,
     state_diff: Optional[dict] = None,
     *,
     llm: Optional[Any] = None,
     tier: Optional[str] = None,
 ) -> dict:
-    """回合后异步局部结算：只允许修改本轮命中的切片，产出 Patch 落库。
+    """回合后异步局部结算：只允许修改本轮主 Agent 实际翻阅的切片，产出 Patch 落库。
 
-    检定失败等未真正落地的情形由结算模型保持原状；任何异常只记 warning
-    并返回空结果，绝不阻断主流程。
+    检定失败等未真正落地的情形由结算模型保持原状；空列表零 LLM 快路径返回；
+    任何异常只记 warning 并返回空结果，绝不阻断主流程。
     """
-    if not matched_cards:
+    if not opened_cards:
         return _empty_patch_result()
     try:
         cards = [
             card
-            for card in matched_cards
+            for card in opened_cards
             if isinstance(card, dict) and card.get("id")
         ]
         if not cards:
@@ -536,7 +419,7 @@ def schedule_storylet_settlement(
     storage,
     world_id: str,
     turn_num: int,
-    matched_cards: List[Dict[str, Any]],
+    opened_cards: List[Dict[str, Any]],
     directive_text: str,
     state_diff: Optional[dict] = None,
     *,
@@ -544,7 +427,7 @@ def schedule_storylet_settlement(
     tier: Optional[str] = None,
 ) -> Optional[asyncio.Task]:
     """在当前事件循环挂接后台局部结算任务；同一世界串行等待前序任务完成。"""
-    if not matched_cards:
+    if not opened_cards:
         return None
     try:
         loop = asyncio.get_running_loop()
@@ -564,7 +447,7 @@ def schedule_storylet_settlement(
             storage,
             world_id,
             turn_num,
-            matched_cards,
+            opened_cards,
             directive_text,
             state_diff=state_diff,
             llm=llm,
@@ -591,14 +474,14 @@ async def maintain_storylets(
     llm: Optional[Any] = None,
     tier: Optional[str] = None,
 ) -> dict:
-    """周期全局维护：结合前情提要与近期对话新增、作废或更新动态切片。
+    """周期全局维护：结合前情提要、近期对话与隐性后果新增、作废或更新动态切片。
 
-    世界无任何卡片且近期对话为空时跳过（零 LLM）；异常只记 warning 并
+    世界无任何卡片且近程记录为空时跳过（零 LLM）；异常只记 warning 并
     返回空结果，绝不回滚或阻断主记忆固化。
     """
     try:
-        # 状态：先等该世界挂起的局部结算落库，避免维护读到过期切片快照
-        await wait_pending_settlement(world_id)
+        # 状态：先等该世界挂起的局部结算彻底落库，避免维护读到过期切片快照
+        await wait_pending_settlement(world_id, timeout=None)
         all_cards = storage.list_storylets(world_id)
         active = [
             card for card in all_cards
@@ -611,9 +494,9 @@ async def maintain_storylets(
                 recent = []
         else:
             recent = list(recent_turns)
-        recent_text = _render_recent(recent)
+        recent_text = _render_recent_with_hidden(recent)
         if not all_cards and not recent_text.strip():
-            return _empty_patch_result()  # 状态：无卡片且无近期对话，跳过维护
+            return _empty_patch_result()  # 状态：无卡片且无近期记录，跳过维护
         llm_fn = _resolve_llm(llm)
         if llm_fn is None:
             logger.warning(
@@ -622,7 +505,7 @@ async def maintain_storylets(
             return _empty_patch_result()
         world = _world_snapshot(storage, world_id)
         recap = str(world.get("global_recap") or "").strip() or "（暂无前情提要）"
-        max_add = int(_cfg("max_add_per_maintain", 3))
+        max_add = int(_cfg("max_add_per_maintain", 2))
         max_active = int(_cfg("max_active", 50))
         max_content_chars = int(_cfg("max_content_chars", 500))
         effective_turn = (
@@ -682,6 +565,7 @@ async def maintain_storylets(
             max_active=max_active,
             max_add=max_add,
             max_content_chars=max_content_chars,
+            require_turn_exists=True,
         )
         if not isinstance(applied, dict):
             applied = _empty_patch_result()

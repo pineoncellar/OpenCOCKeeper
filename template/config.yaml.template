@@ -101,29 +101,28 @@ context:
     llm_tier: "smart"              # 战斗裁决档（对齐 Director）
     temperature: 0.3                # 微低于导演档，压缩战斗数值发散
     max_iterations: 6               # 单实体裁决工具轮次预算（每行动者独立闭环，防触顶）
-  # 档案官（Archivist）：场景手记建档与重返核验的模型档位。
-  # 统一 smart 档（首次建档 30~90s 属已裁决的可接受代价）；温度取低以压缩手记发散
+  # 档案官（Archivist）：仅用于 query_archivist 单步原文兜底速查的模型档位。
+  # 统一 smart 档；温度取低以压缩速查摘录发散
   archivist:
-    llm_tier: "smart"              # 建档 / 核验 / 快查统一档（对齐 Director）
-    temperature: 0.3                # 手记需结构化稳定输出，压低发散
+    llm_tier: "smart"              # 单步速查档位（对齐 Director）
+    temperature: 0.3                # 速查摘录需稳定输出，压低发散
   # 模组导入器（Module Importer）：长文本切片提炼与合并的模型档位
   module_importer:
     llm_tier: "smart"              # 导入档（对齐 Director）
     temperature: 0.3                # 提炼需结构化稳定输出，压低发散
     max_input_chars: 24000          # 单次直接送入模型的最大字符数
     chunk_chars: 12000              # 超长文本的切片字符数
-  # 动态 Storylets（Archivist 切片池）：路由 / 局部结算 / 周期维护参数
+  # 动态 Storylets（Archivist 切片池）：目录直出阈值 / 局部结算 / 周期维护参数
   storylets:
-    router_tier: "fast"             # 回合前轻量路由档位
-    router_temperature: 0.1         # 低温度保证路由筛选稳定
+    catalog_inline_threshold: 35    # 活跃卡不超过该值时直出精简目录，超过自动切顶层分组地图
     settle_tier: "fast"             # 回合后异步局部结算档位
     settle_temperature: 0.2         # 低温度保证消费与更新收敛
     maintain_tier: "standard"       # 周期全局维护档位
     maintain_temperature: 0.3       # 适度保留动态新增表达力
     max_active: 50                  # 全池活跃切片总数上限
-    max_add_per_maintain: 3         # 单次周期维护最多新增切片数
+    max_add_per_maintain: 2         # 单次周期维护最多新增切片数
     max_content_chars: 500          # 单张切片正文截断上限
-    settle_wait_timeout: 1.5        # 路由前等待前序局部结算的最大秒数
+    settle_wait_timeout: 1.5        # 下一轮装配目录前等待前序局部结算的最大秒数
 
 # ------------------------------------------------------------
 # 适配器层

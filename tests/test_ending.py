@@ -66,17 +66,19 @@ def _ending_step(ending_type="TD", narrative="终局手记：怪物之心被摧�
 
 
 def test_present_directive_schema_has_ending_fields():
-    """PRESENT_DIRECTIVE_SCHEMA 携带 is_ending / ending_type 自描述字段。"""
-    props = PRESENT_DIRECTIVE_SCHEMA["function"]["parameters"]["properties"]
+    """PRESENT_DIRECTIVE_SCHEMA 携带 is_ending / ending_type / scene_state / hidden_notes 字段。"""
+    params = PRESENT_DIRECTIVE_SCHEMA["function"]["parameters"]
+    props = params["properties"]
     assert "is_ending" in props
     assert props["is_ending"]["type"] == "boolean"
     assert "ending_type" in props
     assert props["ending_type"]["type"] == "string"
     assert set(props["ending_type"]["enum"]) == {"HD", "TD", "BD"}
-    # 手记仍为唯一必填——终局字段可选，缺省非终局
-    assert PRESENT_DIRECTIVE_SCHEMA["function"]["parameters"]["required"] == [
-        "narrative_directive",
-    ]
+    assert "scene_state" in props and props["scene_state"]["type"] == "object"
+    assert set(props["scene_state"]["properties"]) == {"time", "location", "present"}
+    assert "hidden_notes" in props and props["hidden_notes"]["type"] == "string"
+    # 手记仍为唯一必填——终局与时空/隐性后果字段可选
+    assert params["required"] == ["narrative_directive"]
 
 
 def test_extract_ending_normalization():
@@ -118,6 +120,46 @@ async def test_run_turn_non_ending_defaults(storage, world_id, fake_llm):
     assert directive.ending_type == ""
     turn = storage.get_turn(world_id, directive.turn_num)
     assert "is_ending" not in turn["context_data"]
+
+
+async def test_hidden_notes_persisted_but_not_passed_to_narrator(
+    storage, world_id, fake_llm
+):
+    """hidden_notes 入库本轮 context_data，但绝不进入导演手记与 Narrator 上下文。"""
+    _seed_pc(storage, world_id)
+    storage.update_world(world_id, global_recap="调查员潜入档案室。")
+    hidden = "看守发现有人潜入，暗中记仇，下次遭遇会警觉。"
+    fake_llm.set_response(
+        "smart",
+        lambda messages: {
+            "text": None,
+            "tool_calls": [
+                {
+                    "id": "c_hidden",
+                    "name": "present_directive",
+                    "arguments": {
+                        "narrative_directive": "### 规则裁决\n- 潜入成功",
+                        "scene_state": {"location": "档案室"},
+                        "hidden_notes": hidden,
+                    },
+                }
+            ],
+        },
+    )
+    fake_llm.set_response(
+        "standard", "【档案室 - 走廊 - 夜】\n门锁轻响，你溜进房间。"
+    )
+    turn = await run_narrated_turn(
+        storage, world_id, "潜入档案室", llm=fake_llm.call,
+    )
+    cd = storage.get_turn(world_id, turn.directive.turn_num)["context_data"]
+    assert cd["hidden_notes"] == hidden
+    assert "记仇" not in cd["directive"]
+    assert "记仇" not in cd["assistant"]
+    narrator_calls = [c for c in fake_llm.calls if c["tier"] == "standard"]
+    assert narrator_calls, "Narrator 应被调用"
+    narrator_text = str(narrator_calls[0]["messages"])
+    assert "记仇" not in narrator_text
 
 
 # ====================================================================

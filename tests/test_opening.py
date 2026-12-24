@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 @File     :   test_opening.py
-@Desc     :   Opening Agent 开场测试：前置校验（无静默降级）/ 契约提取 / Turn 0 三件套落库
-             / 幂等保护 / 演播失败零残留
+@Desc     :   Opening Agent 开场测试：前置校验（无静默降级）/ 契约提取 / scene_state 写入与回滚
+             / Turn 0 三件套落库 / 幂等保护 / 演播失败零残留
 @Note     :   FakeLLM 模拟工具闭环（search + get_pc_background -> present_opening 交卷）；
              FakeMemory 内存后端验证 seed 记忆直写；turn 0 固化标记防二次提炼
 """
@@ -30,36 +30,18 @@ def _seed_pc(storage, world_id, entity_id="pc_01", occupation="私家侦探"):
     )
 
 
-def _scene_build_json(scene_name: str) -> str:
-    """档案官建档输出（JSON），供 fake 在收到建档请求时返回。"""
-    import json
-
-    return json.dumps(
-        {
-            "scene_name": scene_name,
-            "arrival_snapshot": "事务所所在的街角雨后泛着水光",
-            "base_note": "# 场景手记：事务所\n### 1. 场景风貌与公开陈设\n- 环境基调：雨后的潮气",
-        },
-        ensure_ascii=False,
-    )
-
-
 def _opening_step(
     scene_tag="阿诺兹堡 - 调查员事务所 - 雨后下午",
     narrative="雨后的清晨，委托人叩响事务所的门，递上一张名片与一份书单。",
     memories=("道格拉斯·金博尔一年前失踪未留踪迹。", "失窃的只有五本旧书。"),
-    scene_name=None,
+    scene_state=None,
 ):
     """构造 fake 响应：首轮返回检索类工具调用，回填后调 present_opening 交卷。
 
-    scene_name 为 None 时 present_opening 不填该字段（用于验证降级取报幕首段）；
-    若收到档案官建档请求（system 含「档案官」），返回建档 JSON。
+    scene_state 为 None 时 present_opening 不填该字段（用于验证报幕拆分兜底）。
     """
 
     def step(messages):
-        system = next((m["content"] for m in messages if m["role"] == "system"), "")
-        if "档案官" in system:
-            return _scene_build_json(scene_name or "测试模组")
         if any(m["role"] == "tool" for m in messages):
             arguments = {
                 "scene_tag": scene_tag,
@@ -67,8 +49,8 @@ def _opening_step(
                 "narrative_directive": narrative,
                 "seeded_memories": list(memories),
             }
-            if scene_name is not None:  # 状态：仅在显式指定时携带，否则验证缺省降级
-                arguments["scene_name"] = scene_name
+            if scene_state is not None:  # 状态：仅在显式指定时携带，否则验证缺省兜底
+                arguments["scene_state"] = scene_state
             return {
                 "text": None,
                 "tool_calls": [
@@ -137,6 +119,7 @@ async def test_opening_setup_extracts_contract(storage, world_id, fake_llm):
     setup = await run_opening_setup(storage, world_id, llm=fake_llm.call)
     assert setup.scene_tag == "阿诺兹堡 - 调查员事务所 - 雨后下午"
     assert "叩响事务所" in setup.narrative_directive
+    assert setup.scene_state == {"location": "阿诺兹堡 - 调查员事务所", "time": "雨后下午"}
     assert setup.summary == "受托委托：委托人求查叔叔失踪与旧书失窃。"
     assert setup.seeded_memories == [
         "道格拉斯·金博尔一年前失踪未留踪迹。",
@@ -185,6 +168,11 @@ async def test_opening_narration_commits_turn0_three_part(storage, world_id, fak
     assert cd["directive"] and "叩响事务所" in cd["directive"]
     assert cd["scene_tag"] == "阿诺兹堡 - 调查员事务所 - 雨后下午"
     assert cd["assistant"] == opened.narration
+    assert cd["prev_scene_state"] == {}
+    assert cd["scene_state"] == opened.setup.scene_state
+    assert storage.get_scene_state(world_id) == {
+        "location": "阿诺兹堡 - 调查员事务所", "time": "雨后下午", "present": "",
+    }
     # ② seed 记忆直写 RAG（内存后端桶内绑 turn 0）
     hits = await mem.search("道格拉斯", world_id)
     assert any("道格拉斯" in h.text for h in hits)
@@ -277,7 +265,8 @@ async def test_opening_narration_seed_failure_rolls_back_turn0(
 ):
     """seed_events 抛错：转 OpeningError 并回滚 Turn 0，随后可干净重试。"""
     _seed_pc(storage, world_id)
-    fake_llm.set_response("smart", _opening_step(scene_name="测试模组"))
+    state = {"time": "雨后下午", "location": "事务所", "present": "委托人与调查员"}
+    fake_llm.set_response("smart", _opening_step(scene_state=state))
     fake_llm.set_response(
         "standard",
         "【测试模组 - 事务所 - 雨后下午】\n雨后的清晨，委托人叩响了事务所的门……",
@@ -291,76 +280,83 @@ async def test_opening_narration_seed_failure_rolls_back_turn0(
     with pytest.raises(OpeningError):
         await run_opening_narration(storage, world_id, memory=memory, llm=fake_llm.call)
     assert storage.get_turn(world_id, 0) is None
+    assert storage.get_scene_state(world_id) == {}
     assert (storage.get_world(world_id) or {}).get("global_recap") == ""
+    # 状态：落库失败回滚时不应产生幽灵 narration trace 事件
+    assert [
+        e for e in get_trace_store().load_turn(world_id, 0)
+        if e.event_type == "narration"
+    ] == []
 
     retried = await run_opening_narration(
         storage, world_id, memory=FakeMemory(storage=storage), llm=fake_llm.call,
     )
     assert retried.narration
     assert storage.get_turn(world_id, 0) is not None
+    assert storage.get_scene_state(world_id) == {
+        "time": "雨后下午", "location": "事务所", "present": "委托人与调查员",
+    }
 
 
 # ====================================================================
-# 开局建档（设计稿第十一节裁决 2：开场即建档）
+# 开场时空坐标（scene_state 写入、报幕兜底与回滚）
 # ====================================================================
 
 
-async def test_opening_builds_scene_note(storage, world_id, fake_llm):
-    """present_opening 给出 scene_name 时：落一份手记并切活跃场景指针。"""
+def test_present_opening_schema_uses_scene_state_not_scene_name():
+    """present_opening schema 已移除旧 scene_name 建档字段，新增可选 scene_state。"""
+    from src.agent.opening import PRESENT_OPENING_SCHEMA
+
+    params = PRESENT_OPENING_SCHEMA["function"]["parameters"]
+    props = params["properties"]
+    assert "scene_state" in props
+    assert "scene_name" not in props
+    assert set(props["scene_state"]["properties"]) == {"time", "location", "present"}
+    assert params["required"] == ["scene_tag", "narrative_directive", "seeded_memories"]
+
+
+async def test_opening_persists_scene_state(storage, world_id, fake_llm):
+    """present_opening 给出 scene_state 时：写入 world_state 并在 Turn 0 记 prev_scene_state。"""
     _seed_pc(storage, world_id)
-    fake_llm.set_response("smart", _opening_step(scene_name="测试模组"))
+    state = {"time": "雨后下午", "location": "事务所", "present": "委托人与调查员"}
+    fake_llm.set_response("smart", _opening_step(scene_state=state))
     opened = await run_opening_narration(storage, world_id, llm=fake_llm.call)
 
-    assert opened.setup.scene_name == "测试模组"
-    notes = storage.list_scene_notes(world_id)
-    assert len(notes) == 1
-    assert notes[0]["scene_name"] == "测试模组"
-    assert notes[0]["arrival_snapshot"]  # 入口快照就位
-    assert storage.get_active_scene_key(world_id) == notes[0]["scene_key"]
-    assert storage.get_turn(world_id, 0) is not None  # 三件套照常落库
+    assert opened.setup.scene_state == state
+    assert storage.get_scene_state(world_id) == state
+    turn = storage.get_turn(world_id, 0)
+    assert turn["context_data"]["scene_state"] == state
+    assert turn["context_data"]["prev_scene_state"] == {}
+    assert storage.get_turn(world_id, 0) is not None
 
 
-async def test_opening_scene_note_without_explicit_llm(storage, world_id, fake_llm, monkeypatch):
-    """不传 llm 时动态解析 src.llm.call_llm：开场建档不跳过，手记落库并切换活跃场景。"""
-    _seed_pc(storage, world_id)
-    monkeypatch.setattr("src.llm.call_llm", fake_llm.call)
-    fake_llm.set_response("smart", _opening_step(scene_name="测试模组"))
-    fake_llm.set_response(
-        "standard",
-        "【测试模组 - 事务所 - 雨后下午】\n雨后的清晨，委托人叩响了事务所的门……",
-    )
-    opened = await run_opening_narration(storage, world_id)
-
-    assert opened.setup.scene_name == "测试模组"
-    notes = storage.list_scene_notes(world_id)
-    assert len(notes) == 1
-    assert notes[0]["scene_name"] == "测试模组"
-    assert notes[0]["base_note"]
-    assert notes[0]["arrival_snapshot"]
-    assert storage.get_active_scene_key(world_id) == notes[0]["scene_key"]
-
-
-async def test_opening_scene_name_falls_back_to_scene_tag(storage, world_id, fake_llm):
-    """present_opening 漏填 scene_name：降级取报幕首段，不抛错。"""
+async def test_opening_scene_state_falls_back_to_scene_tag(storage, world_id, fake_llm):
+    """present_opening 漏填 scene_state：从报幕拆分兜底，不抛错。"""
     _seed_pc(storage, world_id)
     fake_llm.set_response(
         "smart",
-        _opening_step(scene_tag="测试模组 - 事务所 - 雨后下午", scene_name=None),
+        _opening_step(scene_tag="测试模组 - 事务所 - 雨后下午", scene_state=None),
     )
     opened = await run_opening_narration(storage, world_id, llm=fake_llm.call)
 
-    assert opened.setup.scene_name == "测试模组"
-    assert storage.get_active_scene_key(world_id)  # 用降级名建档成功
-    assert storage.list_scene_notes(world_id)[0]["scene_name"] == "测试模组"
-
-
-async def test_opening_scene_build_failure_degrades(storage, world_id, fake_llm):
-    """建档失败（模组检索为空）不阻断开场：Turn 0 照常落库，装配走占位兜底。"""
-    _seed_pc(storage, world_id)
-    fake_llm.set_response("smart", _opening_step(scene_name="北极考察站"))
-    opened = await run_opening_narration(storage, world_id, llm=fake_llm.call)
-
-    assert opened.narration
+    assert opened.setup.scene_state == {
+        "time": "雨后下午", "location": "测试模组 - 事务所",
+    }
+    assert storage.get_scene_state(world_id) == {
+        "time": "雨后下午", "location": "测试模组 - 事务所", "present": "",
+    }
     assert storage.get_turn(world_id, 0) is not None
-    assert storage.list_scene_notes(world_id) == []
-    assert storage.get_active_scene_key(world_id) == ""
+
+
+def test_opening_and_narrator_prompts_forbid_early_npc_infodump():
+    """开场提示词禁止 NPC 在 Turn 0 提前吐露案情或抛选项菜单。"""
+    from src.core.prompts import get_prompt
+
+    opening_sys = get_prompt("opening.system")
+    present_desc = get_prompt("opening.present_opening")
+    narrator_sys = get_prompt("narrator.system")
+    assert "严禁让 NPC 在开场" in opening_sys
+    assert "严禁让 NPC 抛调查方向列表或选择题" in opening_sys
+    assert "严禁把尚未开口的 NPC 案情细节" in opening_sys
+    assert "严禁让 NPC 在开场自动吐露" in present_desc
+    assert "严禁让 NPC 提前倾倒案情" in narrator_sys

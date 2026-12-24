@@ -96,10 +96,10 @@ class OpeningError(OpenCOCKeeperError):
 
 
 class SceneError(OpenCOCKeeperError):
-    """场景手记（Archivist）失败：建档/重返核验的检索或 LLM 抽取失败、场景 key 冲突等。
+    """档案官单步速查失败：模组原文与记忆检索或 LLM 抽取失败等。
 
-    无静默降级——失败即不写半截手记、不切 active_scene_key，由主 Agent 决定重试或
-    改用 query_archivist 兜底；工具层把它转成错误镜像回填模型，不中断闭环。
+    无静默降级——失败即明确报错，由主 Agent 决定重试或改用其他信息源；
+    工具层把它转成错误镜像回填模型，不中断闭环。
     """
 
 

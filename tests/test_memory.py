@@ -13,7 +13,7 @@ import pytest
 from src.core.exceptions import MemoryOperationError, WorldNotFoundError
 from src.core.ids import make_world_id
 from src.memory import FakeMemory, FakeMemoryBackend, Memory
-from src.memory.interface import _parse_events
+from src.memory.interface import _parse_events, _render_turn
 
 
 # ============================================
@@ -286,6 +286,29 @@ def test_parse_events_variants():
     ]
     assert _parse_events('["a", "b"]') == [{"text": "a"}, {"text": "b"}]
     assert _parse_events("not-json") == []
+
+
+def test_render_turn_skips_hidden_and_rollback_context_keys():
+    turn = {
+        "turn_num": 4,
+        "context_data": {
+            "user": "我趴在窗外偷看",
+            "assistant": "窗帘合上了。",
+            "hidden_notes": "玛丽在窗后撞见偷窥并暗中记仇。",
+            "prev_scene_state": {"location": "玛丽家窗外"},
+            "scene_state": {"location": "玛丽家"},
+            "checks": [],
+        },
+    }
+    text = _render_turn(turn)
+    assert "第4轮" in text
+    assert "user: 我趴在窗外偷看" in text
+    assert "assistant: 窗帘合上了。" in text
+    assert "scene_state" in text
+    assert "hidden_notes" not in text
+    assert "玛丽在窗后撞见偷窥并暗中记仇" not in text
+    assert "prev_scene_state" not in text
+    assert "玛丽家窗外" not in text
 
 
 # ============================================

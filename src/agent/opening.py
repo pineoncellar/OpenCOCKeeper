@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.agent.directive import NarrativeDirective
+from src.agent.directive import NarrativeDirective, extract_scene_state
 from src.agent.loop import ToolRunner, _run_pc_background_tool, _run_search_tool, run_tool_loop
 from src.agent.module_importer import get_module_storylets
 from src.agent.narrator import Narrator
@@ -34,22 +34,13 @@ logger = get_logger(__name__)
 DEFAULT_TIER = "smart"
 
 
-def _resolve_llm(llm: Optional[Any]) -> Any:
-    """运行时解析 LLM 入口：显式注入优先，缺省动态取 src.llm.call_llm 保留 monkeypatch。"""
-    if llm is not None:
-        return llm
-    from src import llm as llm_module
-
-    return getattr(llm_module, "call_llm", None)
-
-
 # ====================================================================
 # 收尾工具：present_opening
 # ====================================================================
 
 PRESENT_OPENING_NAME = "present_opening"
 
-# 收尾工具 schema：产出开场契约四要素（场景报幕 / 大纲提炼 / 开场手记 / 前情记忆）
+# 收尾工具 schema：产出开场契约五要素（场景报幕 / 时空坐标 / 大纲提炼 / 开场手记 / 前情记忆）
 def build_present_opening_schema() -> Dict[str, Any]:
     """构建 present_opening 收尾工具 schema；description 动态读配置（热重载生效）。"""
     return {
@@ -64,9 +55,14 @@ def build_present_opening_schema() -> Dict[str, Any]:
                         "type": "string",
                         "description": get_prompt("opening.params.scene_tag"),
                     },
-                    "scene_name": {
-                        "type": "string",
-                        "description": get_prompt("opening.params.scene_name"),
+                    "scene_state": {
+                        "type": "object",
+                        "description": get_prompt("opening.params.scene_state"),
+                        "properties": {
+                            "time": {"type": "string", "description": "开场时间"},
+                            "location": {"type": "string", "description": "开场地点的简短名称"},
+                            "present": {"type": "string", "description": "开场在场角色"},
+                        },
                     },
                     "opening_summary": {
                         "type": "string",
@@ -114,7 +110,7 @@ class OpeningSetupResult:
 
     scene_tag: str                       # 首行场景报幕文本（如 '事务所 - 雨后下午'）
     narrative_directive: str             # 供 Narrator 演播的开场导演手记（Markdown）
-    scene_name: str = ""                 # 开场所在地简短场景名（建档用；缺省取报幕首段）
+    scene_state: Dict[str, str] = field(default_factory=dict)  # 开场时空坐标（缺省由报幕拆分兜底）
     seeded_memories: List[str] = field(default_factory=list)  # 需预植入 RAG 的前情记忆
     summary: str = ""                    # 模组大纲提炼（驱动机制 + hook）
     turn_num: int = 0                    # 开场固定落在 Turn 0
@@ -153,6 +149,22 @@ def _split_complete(items: List[str]) -> Tuple[List[str], List[str]]:
     return complete, dropped
 
 
+def _fallback_scene_state(scene_tag: str) -> Dict[str, str]:
+    """scene_state 缺失时从场景报幕兜底拆分：末段作时间，其余作地点。"""
+    raw = (scene_tag or "").strip()
+    if not raw:
+        return {}
+    normalized = raw
+    for dash in ("—", "–", "－"):
+        normalized = normalized.replace(dash, "-")
+    parts = [p.strip() for p in normalized.split("-") if p.strip()]
+    if not parts:
+        return {}
+    if len(parts) == 1:
+        return {"location": parts[0]}
+    return {"time": parts[-1], "location": " - ".join(parts[:-1])}
+
+
 def _extract_opening_setup(
     arguments: Optional[dict], fallback: str = ""
 ) -> OpeningSetupResult:
@@ -162,11 +174,12 @@ def _extract_opening_setup(
     if not narrative:
         narrative = fallback
     scene = str(args.get("scene_tag") or "").strip()
-    scene_name = str(args.get("scene_name") or "").strip()
-    if not scene_name and scene:
-        # 状态：模型漏填 scene_name 时降级取报幕首段（'阿诺兹堡 - 事务所 - 雨后' → '阿诺兹堡'）
-        scene_name = scene.split("-")[0].strip()
-        logger.warning("Opening 未产出 scene_name，降级取报幕首段: %s", scene_name)
+    scene_state = extract_scene_state(args)
+    if not scene_state:
+        # 状态：模型漏填 scene_state 时从报幕拆分兜底，避免时空坐标空缺
+        scene_state = _fallback_scene_state(scene)
+        if scene_state:
+            logger.warning("Opening 未产出 scene_state，降级从 scene_tag 拆分: %s", scene_state)
     summary = str(args.get("opening_summary") or "").strip()
     mems = args.get("seeded_memories") or []
     if isinstance(mems, list):
@@ -185,7 +198,7 @@ def _extract_opening_setup(
     return OpeningSetupResult(
         scene_tag=scene,
         narrative_directive=narrative,
-        scene_name=scene_name,
+        scene_state=scene_state or {},
         seeded_memories=mems,
         summary=summary,
     )
@@ -212,7 +225,7 @@ def build_opening_runner(storage, memory: Optional[Any] = None) -> ToolRunner:
 
 
 def _opening_schemas() -> List[Dict[str, Any]]:
-    """开场 Agent 工具 schema：从主 Agent 5 工具清单中挑 search/get_pc_background，
+    """开场 Agent 工具 schema：从主 Agent 工具清单中取 search_module/get_pc_background，
     再拼 present_opening 收尾——保证与主 Agent 同构、schema 描述复用。"""
     all_schemas = {s["function"]["name"]: s for s in build_tool_schemas()}
     return [
@@ -268,8 +281,9 @@ async def run_opening_setup(
             "role": "user",
             "content": (
                 f"当前世界: {world_id}（绑定模组: {module_name}）。"
-                f"请先检索模组开篇章节提炼驱动机制与事件 hook，再读取调查员职业与背景，"
-                f"裁定最契合的开场切入点后调用 present_opening 交卷。"
+                f"请先检索模组开篇章节把握公开背景与驱动机制，再读取调查员职业与背景，"
+                f"裁定最契合的开场切入点（开场只交代简要背景、眼前画面与简短照面，"
+                f"严禁让 NPC 提前吐露案情细节）后调用 present_opening 交卷。"
             ),
         },
     ]
@@ -310,35 +324,6 @@ async def run_opening_setup(
 # ====================================================================
 # Turn 0 演播管线（决策 -> 演播 -> 三件套落库）
 # ====================================================================
-
-
-async def _open_scene(storage, world_id: str, setup: OpeningSetupResult, *, llm=None, tier=None) -> None:
-    """开场即建档（设计稿第十一节裁决 2）：写 scene_notes 并切活跃场景指针。
-
-    未显式传入 llm 时动态解析 src.llm.call_llm（兼容测试 monkeypatch）。
-    失败降级：建档是增强项（装配层对无手记有占位兑底，Director 后续 switch_scene 会补建），
-    故任何失败只记 warning 不抛————否则模型给的开场场景名在模组里恰好检索不到时，
-    整个世界创建都会被拖垮，而开场契约本身已经产出。
-    """
-    if not setup.scene_name:
-        logger.warning("开场未产出场景名，跳过建档（装配将显示暂无场景手记）")
-        return
-    llm_fn = _resolve_llm(llm)
-    from src.agent.scene import orchestrate_scene
-
-    world = storage.get_world(world_id) or {}
-    try:
-        await orchestrate_scene(
-            storage,
-            llm_fn,
-            tier,
-            world_id,
-            setup.scene_name,
-            module_name=world.get("module_name") or "",
-            turn_num=0,
-        )
-    except Exception as e:  # noqa: BLE001  建档降级：不阻断开场（见函数 docstring）
-        logger.warning("开场建档失败，已降级继续: %s: %s", type(e).__name__, e)
 
 
 async def run_opening_narration(
@@ -385,12 +370,6 @@ async def run_opening_narration(
     except Exception as e:  # noqa: BLE001  开场演播失败统一转 OpeningError
         raise OpeningError(f"开场演播失败: {type(e).__name__}: {e}") from e
 
-    # 状态：发布开场演播文本事件到 TraceBus（Turn 0）——与常规轮 pipeline.py 对齐，
-    # 使开场白进入 trace 流，WebUI SSE 与 scripts/export_dialogue.py 均可读取
-    await get_trace_bus().publish(make_narration_event(
-        narration, world_id=world_id, turn_num=0,
-    ))
-
     # 状态：副作用前读取原前情提要，异常回滚时据此判断是否恢复
     prev_recap = (storage.get_world(world_id) or {}).get("global_recap") or ""
     recap_updated = False
@@ -409,6 +388,7 @@ async def run_opening_narration(
                 "directive": handoff,
                 "scene_tag": setup.scene_tag,
                 "opening_summary": setup.summary,
+                "scene_state": setup.scene_state,
             },
         )
         turn_committed = True
@@ -423,9 +403,6 @@ async def run_opening_narration(
             await memory.seed_events(world_id, setup.seeded_memories, turn_num=0)
         storage.mark_turns_solidified(world_id, [0])
         storage.update_turn_context_data(world_id, 0, assistant=narration)
-        # 状态：建档放在三件套之后——它自身已降级为"失败只记 warning"，且放最后才不会
-        # 在落库阶段失败时留下"半开场"残留（OpeningError 承诺零残留、可干净重试）
-        await _open_scene(storage, world_id, setup, llm=llm, tier=tier)
     except Exception as e:  # noqa: BLE001  落库/植记忆失败统一转 OpeningError
         # 状态：若 Turn 0 已写入但后续植记忆或标记失败，撤销 Turn 0 保证可干净重试
         if turn_committed:
@@ -440,4 +417,9 @@ async def run_opening_narration(
             except Exception as recap_err:  # noqa: BLE001  回滚失败不掩盖原始错误
                 logger.warning("开场落库失败后回滚前情提要失败 world=%s: %s", world_id, recap_err)
         raise OpeningError(f"开场落库失败: {type(e).__name__}: {e}") from e
+    # 状态：落库完成后再发布开场演播事件到 TraceBus（Turn 0）——与 pipeline.py 对齐，
+    # 保证 WebUI 收到 SSE 刷新 Worlds 面板时 Turn 0、切片池与前情提要均已提交
+    await get_trace_bus().publish(make_narration_event(
+        narration, world_id=world_id, turn_num=0,
+    ))
     return NarratedOpening(setup=setup, narration=narration)

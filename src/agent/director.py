@@ -23,7 +23,9 @@ from src.agent.directive import (
     NarrativeDirective,
     PRESENT_DIRECTIVE_NAME,
     extract_ending,
+    extract_hidden_notes,
     extract_narrative_directive,
+    extract_scene_state,
 )
 from src.agent.schemas import build_main_agent_schemas
 from src.core.exceptions import AgentLoopError
@@ -96,7 +98,7 @@ class Director:
         """执行一轮完整回合，返回《叙事决策大纲》；LLM 失败抛 AgentLoopError。
 
         turn_num 缺省取 storage.next_turn_num（单调自增）；
-        流程：装配 bundle → 闭环决策（4 原子工具 + present_directive 交卷）→
+        流程：装配 bundle → 闭环决策（按需调用目录/切片/规则技能/检定工具 + present_directive 交卷）→
         契约化（state_changes 合并 collected_diffs）→ apply_turn_change 统一落库。
         """
         turn = (
@@ -105,34 +107,19 @@ class Director:
         logger.info(
             "回合开始 world=%s turn=%s action=%s", world_id, turn, _brief(action)
         )
-        # 状态：装配前轻量路由本轮触发切片；空池零 LLM，异常只记 warning 降级为空
-        try:
-            matched_storylets = await storylets_runtime.route_storylets(
-                self._storage, world_id, action, llm=self._llm, turn_num=turn
-            )
-        except Exception as e:  # noqa: BLE001  路由异常绝不阻断主回合
-            logger.warning(
-                "Storylet 路由调用异常，按空命中继续 world=%s turn=%s: %s",
-                world_id, turn, e,
-            )
-            matched_storylets = []
-        bundle = assemble(
-            self._storage,
-            world_id,
-            action=action,
-            matched_storylets=matched_storylets,
-        )
+        # 状态：装配前仅等待前序后台局部结算，确保拿到最新活跃切片目录（零前置 LLM）
+        await storylets_runtime.wait_pending_settlement(world_id)
+        bundle = assemble(self._storage, world_id, action=action)
         # 状态：装配完成即发布四层 Token 预算事件，供 WebUI 观测上下文膨胀来源
         await get_trace_bus().publish(make_context_budget_event(
             bundle.token_budget,
-            scene_key=bundle.scene_key,
             has_blueprint=bundle.has_blueprint,
             has_table_profile=bundle.has_table_profile,
             world_id=world_id,
             turn_num=turn,
         ))
         llm_fn = self._resolve_llm()
-        # 状态：解析后的 llm 同时注入 runner 与工具闭环，场景工具与主循环共用同一入口
+        # 状态：解析后的 llm 同时注入 runner 与工具闭环，档案官速查与主循环共用同一入口
         runner = build_default_runner(
             self._storage, memory=self._memory, rng=self._rng,
             llm=llm_fn, tier=self._tier,
@@ -142,6 +129,7 @@ class Director:
         runner.reset_diffs()
         runner.reset_checks()
         runner.reset_battlefield()
+        runner.reset_opened_storylets()
         result = await run_tool_loop(
             llm_fn,
             self._tier,
@@ -158,6 +146,8 @@ class Director:
             raise AgentLoopError(
                 f"主 Agent 决策失败: {result.final.error or '未知错误'}"
             ) from None
+        scene_state: Optional[dict] = None
+        hidden_notes = ""
         if result.stop_call:
             # 状态：经 present_directive 正常交卷，提取导演手记（缺失时降级用最终文本）
             narrative = extract_narrative_directive(
@@ -166,6 +156,9 @@ class Director:
             )
             # 状态：终局信号（is_ending / ending_type）为模型权威的叙事字段，提取并归一化
             is_ending, ending_type = extract_ending(result.stop_call["arguments"])
+            # 状态：时空坐标与隐性后果仅存契约与库，hidden_notes 绝不拼入手记
+            scene_state = extract_scene_state(result.stop_call["arguments"])
+            hidden_notes = extract_hidden_notes(result.stop_call["arguments"])
             converged = True
         elif result.final.text:
             # 状态：模型直接文本收敛（未调收尾工具），以最终文本为导演手记降级
@@ -180,6 +173,10 @@ class Director:
             "assistant": narrative,
             "checks": runner.collected_checks,
         }
+        if scene_state:  # 状态：携带 scene_state 触发 commit_turn 记录 prev_scene_state 并更新坐标
+            context_data["scene_state"] = scene_state
+        if hidden_notes:  # 状态：隐性后果入库供动态切片维护，绝不给 Narrator
+            context_data["hidden_notes"] = hidden_notes
         if is_ending:  # 状态：终局轮持久化终局字段，供收尾管线与审计回查
             context_data["is_ending"] = True
             context_data["ending_type"] = ending_type
@@ -218,5 +215,7 @@ class Director:
             is_ending=is_ending,
             ending_type=ending_type,
             combat_intro=combat_intro,
-            matched_storylets=matched_storylets,
+            scene_state=scene_state,
+            hidden_notes=hidden_notes,
+            opened_storylets=list(runner.opened_storylets),
         )

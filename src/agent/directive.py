@@ -51,6 +51,19 @@ def build_present_directive_schema() -> Dict[str, Any]:
                         "enum": [ENDING_TYPE_HD, ENDING_TYPE_TD, ENDING_TYPE_BD],
                         "description": get_prompt("directive.params.ending_type"),
                     },
+                    "scene_state": {
+                        "type": "object",
+                        "description": get_prompt("directive.params.scene_state"),
+                        "properties": {
+                            "time": {"type": "string", "description": "当前时间，仅在变化时填写"},
+                            "location": {"type": "string", "description": "当前地点，仅在变化时填写"},
+                            "present": {"type": "string", "description": "在场角色，仅在变化时填写"},
+                        },
+                    },
+                    "hidden_notes": {
+                        "type": "string",
+                        "description": get_prompt("directive.params.hidden_notes"),
+                    },
                 },
                 "required": ["narrative_directive"],
             },
@@ -75,7 +88,9 @@ class NarrativeDirective:
     is_ending: bool = False                   # 是否终局轮（模型权威的叙事信号，非程序判定）
     ending_type: str = ""                     # 终局类型 HD/TD/BD，非终局为空串
     combat_intro: str = ""                    # 战斗开场公告（start_combat 后由程序生成，透传 Narrator 宣布战斗开始）
-    matched_storylets: List[Dict[str, Any]] = field(default_factory=list)  # 本轮命中的触发切片（供回合后局部结算）
+    scene_state: Optional[Dict[str, str]] = None  # 本轮更新后的时空坐标（仅模型填写时存在）
+    hidden_notes: str = ""                    # 本轮埋下的隐性后果（存库但不透传 Narrator）
+    opened_storylets: List[Dict[str, Any]] = field(default_factory=list)  # 本轮实际翻开的切片（供回合后局部结算）
 
 
 def extract_narrative_directive(
@@ -91,6 +106,35 @@ def extract_narrative_directive(
     if isinstance(value, str) and value.strip():
         return value.strip()
     return fallback
+
+
+def extract_scene_state(arguments: Optional[dict]) -> Optional[Dict[str, str]]:
+    """从收尾调用参数提取时空坐标；缺失、非对象或全空时返回 None。
+
+    仅保留 time / location / present 三个短字符串字段并去首尾空白，
+    未知键与空串丢弃，确保只有明确时空变化才触发落库与回档记录。
+    """
+    if not arguments:
+        return None
+    value = arguments.get("scene_state")
+    if not isinstance(value, dict):
+        return None
+    state: Dict[str, str] = {}
+    for key in ("time", "location", "present"):
+        raw = value.get(key)
+        if isinstance(raw, str) and raw.strip():
+            state[key] = raw.strip()
+    return state or None
+
+
+def extract_hidden_notes(arguments: Optional[dict]) -> str:
+    """从收尾调用参数提取隐性后果笔记；非文本或空白返回空串。"""
+    if not arguments:
+        return ""
+    value = arguments.get("hidden_notes")
+    if isinstance(value, str):
+        return value.strip()
+    return ""
 
 
 def extract_ending(arguments: Optional[dict]) -> Tuple[bool, str]:
