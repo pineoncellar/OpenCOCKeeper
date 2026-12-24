@@ -207,3 +207,33 @@ async def test_worker_shared_lock_identity(storage, world_id, fake_llm):
         FakeMemory(storage=storage), storage=storage, min_turns=1
     )
     assert worker.get_world_lock(world_id) is worker.get_world_lock(world_id)
+
+
+def test_undo_from_restores_scene_state_range(storage, world_id, fake_llm):
+    """物理回档同一事务内按区间起点 prev_scene_state 精确恢复时空坐标。"""
+    storage.commit_turn(
+        world_id,
+        1,
+        state_diff={},
+        context_data={
+            "scene_state": {"time": "晨", "location": "事务所", "present": "费莉西蒂"}
+        },
+    )
+    after_t1 = storage.get_scene_state(world_id)
+    storage.commit_turn(
+        world_id,
+        2,
+        state_diff={},
+        context_data={"scene_state": {"location": "玛丽家"}},
+    )
+    storage.commit_turn(
+        world_id,
+        3,
+        state_diff={},
+        context_data={"scene_state": {"time": "夜"}},
+    )
+
+    storage.undo_from(world_id, 2)
+    assert storage.get_scene_state(world_id) == after_t1
+    storage.undo_from(world_id, 1)
+    assert storage.get_scene_state(world_id) == {}

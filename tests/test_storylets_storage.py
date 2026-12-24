@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 @File     :   test_storylets_storage.py
-@Desc     :   步骤 1 存储层测试：迁移 11 幂等、Storylets CRUD/克隆/Patch 护栏、
-             精确回档（undo_turn / undo_from）与 world_save 导出导入
+@Desc     :   步骤 1 存储层测试：迁移 13 幂等、Storylets 分组/检索与精确回档、
+             场景时空坐标多轮精确回档与旧存档兼容导入
 @Note     :   全程使用 conftest 的独立临时库与 900 段 world_id，不触碰真实 data/app.db
 """
 
@@ -28,6 +28,7 @@ def _sample_items():
             "when": "玩家决定前往事务所调查",
             "content": "事务所门廊的铜牌已经发绿。",
             "repeatable": False,
+            "scope": "事务所",
         },
         {
             "id": "s_rumor",
@@ -40,16 +41,17 @@ def _sample_items():
 
 
 # ====================================================================
-# 迁移 11
+# 迁移 11 与迁移 13
 # ====================================================================
 
 
-def test_migration_11_tables_and_idempotent(tmp_path):
-    """旧库补齐迁移 11 后两表齐备，重复 migrate 不报错。"""
+def test_migration_13_tables_and_idempotent(tmp_path):
+    """旧库补齐迁移 13 后两表齐备、旧场景表移除，重复 migrate 不报错。"""
     db = Database(tmp_path / "old_storylets.db")
     db.migrate(MIGRATIONS[:11])
     assert db.user_version() == 11
     s = Storage(db=db)
+    assert db.user_version() == 13
     assert db.user_version() == len(MIGRATIONS)
     s.migrate()  # 状态：重复迁移保持幂等
     conn = db.connect()
@@ -65,19 +67,28 @@ def test_migration_11_tables_and_idempotent(tmp_path):
     }
     storylet_cols = [r[1] for r in conn.execute("PRAGMA table_info(world_storylets)")]
     history_cols = [r[1] for r in conn.execute("PRAGMA table_info(storylet_history)")]
+    world_cols = [r[1] for r in conn.execute("PRAGMA table_info(world_state)")]
     conn.close()
     assert {"world_storylets", "storylet_history"} <= tables
+    assert "scene_notes" not in tables
     assert {
         "idx_world_storylets_status",
+        "idx_world_storylets_scope",
         "idx_storylet_history_turn",
     } <= indexes
+    assert "idx_scene_notes_world" not in indexes
     assert storylet_cols == [
         "world_id", "id", "title", "when_cond", "content", "repeatable",
-        "status", "source", "updated_at_turn",
+        "status", "source", "updated_at_turn", "scope",
     ]
     assert history_cols == [
         "id", "world_id", "turn_num", "storylet_id", "prev_row_json",
     ]
+    assert "scene_state" in world_cols
+    # 状态：回拨版本号重跑迁移 13，列已存在、旧表已删仍须幂等不报错
+    with db.transaction() as conn:
+        conn.execute("PRAGMA user_version = 12")
+    assert db.migrate(MIGRATIONS) == 13
 
 
 # ====================================================================
@@ -101,8 +112,166 @@ def test_seed_storylets_idempotent_and_filters_dirty(storage, world_id):
     assert by_id["s_visit"]["status"] == "active"
     assert by_id["s_visit"]["source"] == "module"
     assert by_id["s_visit"]["when_cond"] == "玩家决定前往事务所调查"
+    assert by_id["s_visit"]["scope"] == "事务所"
+    assert by_id["s_rumor"]["scope"] == "全局"
     assert storage.get_storylet(world_id, "s_visit")["title"] == "拜访事务所"
     assert storage.get_storylet(world_id, "missing") is None
+
+
+def test_storylets_scope_filter_search_and_batch_get(storage, world_id):
+    """scope 过滤、本地检索与按 ID 批量读取均按归一化分组工作。"""
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    storage.apply_storylet_patches(
+        world_id,
+        1,
+        [
+            {
+                "op": "add",
+                "id": "s_funeral",
+                "scope": "葬礼现场",
+                "title": "葬礼上的低语",
+                "when": "玩家靠近灵堂",
+                "content": "神父的祷词里混着一声冷笑。",
+                "repeatable": False,
+            },
+            {
+                "op": "add",
+                "id": "s_default_scope",
+                "scope": "   ",
+                "title": "街头布告",
+                "when": "玩家查看布告栏",
+                "content": "悬赏启事已经被人撕去一角。",
+                "repeatable": False,
+            },
+        ],
+    )
+    funeral = storage.list_storylets(world_id, scope="葬礼现场")
+    assert [r["id"] for r in funeral] == ["s_funeral"]
+    assert storage.get_storylet(world_id, "s_default_scope")["scope"] == "全局"
+    assert storage.list_storylets(world_id, status="active", scope="全局")
+
+    found = storage.search_storylets(world_id, query="冷笑")
+    assert [r["id"] for r in found] == ["s_funeral"]
+    assert [r["id"] for r in storage.search_storylets(world_id, scope="事务所")] == [
+        "s_visit"
+    ]
+    assert storage.search_storylets(world_id, query="不存在的词") == []
+    assert storage.search_storylets(world_id, limit=1)
+    assert len(storage.search_storylets(world_id, limit=1)) == 1
+    assert storage.search_storylets(world_id, limit=0) == []
+
+    batch = storage.get_storylets_by_ids(
+        world_id, ["s_funeral", "missing", "s_visit", "s_funeral"]
+    )
+    assert [r["id"] for r in batch] == ["s_funeral", "s_visit"]
+    assert storage.get_storylets_by_ids(world_id, []) == []
+
+
+def test_storylet_scope_update_and_history_restore(storage, world_id):
+    """scope 更新保留/改写及快照回档完整还原，add 缺省回落全局。"""
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    before = storage.get_storylet(world_id, "s_visit")
+    storage.append_turn(world_id, turn_num=1, state_diff={})
+    storage.apply_storylet_patches(
+        world_id,
+        1,
+        [
+            {"op": "update", "id": "s_visit", "scope": "玛丽家", "content": "改写"},
+            {"op": "update", "id": "s_rumor", "scope": "", "content": "保留分组"},
+        ],
+    )
+    assert storage.get_storylet(world_id, "s_visit")["scope"] == "玛丽家"
+    assert storage.get_storylet(world_id, "s_rumor")["scope"] == "全局"
+    storage.undo_turn(world_id, 1)
+    assert storage.get_storylet(world_id, "s_visit") == before
+    assert storage.list_storylets(world_id) == [
+        storage.get_storylet(world_id, "s_rumor"),
+        before,
+    ]
+
+
+def test_scene_state_merge_and_consecutive_undo_turn(storage, world_id):
+    """scene_state 合并规范化、commit_turn 自动记前值，连续 undo_turn 精确回档。"""
+    assert storage.get_scene_state(world_id) == {}
+    storage.set_scene_state(
+        world_id,
+        {"time": "黄昏", "location": "事务所", "present": "费莉西蒂", "junk": "忽略"},
+    )
+    assert storage.get_scene_state(world_id) == {
+        "time": "黄昏",
+        "location": "事务所",
+        "present": "费莉西蒂",
+    }
+    storage.set_scene_state(world_id, {"location": "玛丽家"})
+    merged = storage.get_scene_state(world_id)
+    assert merged == {"time": "黄昏", "location": "玛丽家", "present": "费莉西蒂"}
+
+    t1 = storage.commit_turn(
+        world_id,
+        1,
+        state_diff={"numeric_changes": {}, "tags": {}, "inventory": {}},
+        context_data={
+            "scene_state": {"time": "夜", "location": "玛丽家", "present": "玛丽"},
+        },
+    )
+    assert t1["context_data"]["prev_scene_state"] == merged
+    assert t1["context_data"]["scene_state"]["location"] == "玛丽家"
+    assert t1["state_diff"] == {"numeric_changes": {}, "tags": {}, "inventory": {}}
+    after_t1 = storage.get_scene_state(world_id)
+    assert after_t1 == {"time": "夜", "location": "玛丽家", "present": "玛丽"}
+
+    t2 = storage.commit_turn(
+        world_id,
+        2,
+        state_diff={"numeric_changes": {}, "tags": {}, "inventory": {}},
+        context_data={"scene_state": {"location": "地下室"}},
+    )
+    assert t2["context_data"]["prev_scene_state"] == after_t1
+    after_t2 = storage.get_scene_state(world_id)
+    assert after_t2 == {"time": "夜", "location": "地下室", "present": "玛丽"}
+
+    storage.commit_turn(world_id, 3, state_diff={}, context_data={"user": "等待"})
+    storage.undo_turn(world_id, 3)
+    assert storage.get_scene_state(world_id) == after_t2
+    storage.undo_turn(world_id, 2)
+    assert storage.get_scene_state(world_id) == after_t1
+    storage.undo_turn(world_id, 1)
+    assert storage.get_scene_state(world_id) == merged
+
+
+def test_scene_state_undo_from_multiple_turns(storage, world_id):
+    """undo_from 以区间内最早变更的前值精确恢复，支持连续多轮倒序回档。"""
+    t0 = storage.commit_turn(
+        world_id,
+        0,
+        state_diff={},
+        context_data={
+            "scene_state": {"time": "晨", "location": "事务所", "present": "费莉西蒂"}
+        },
+    )
+    assert t0["context_data"]["prev_scene_state"] == {}
+    after_t0 = storage.get_scene_state(world_id)
+    storage.commit_turn(
+        world_id,
+        1,
+        state_diff={},
+        context_data={"scene_state": {"location": "书房"}},
+    )
+    after_t1 = storage.get_scene_state(world_id)
+    storage.commit_turn(world_id, 2, state_diff={}, context_data={"user": "无坐标变化"})
+    storage.commit_turn(
+        world_id,
+        3,
+        state_diff={},
+        context_data={"scene_state": {"time": "夜"}},
+    )
+
+    storage.undo_from(world_id, 2)
+    assert storage.get_scene_state(world_id) == after_t1
+    storage.undo_from(world_id, 1)
+    assert storage.get_scene_state(world_id) == after_t0
+    storage.undo_from(world_id, 0)
+    assert storage.get_scene_state(world_id) == {}
 
 
 def test_seed_storylets_turn0_rollback(storage, world_id):
@@ -464,15 +633,25 @@ def test_undo_from_restores_multiple_turns(storage, world_id):
 
 
 def test_export_import_roundtrip_keeps_storylets(storage, world_id):
-    """导出后改名导入：卡片池与快照日志完整恢复且可继续回档。"""
+    """导出后改名导入：卡片池、scope、时空坐标与快照日志完整恢复且可继续回档。"""
     storage.seed_storylets(world_id, _sample_items(), turn_num=0)
-    storage.append_turn(world_id, turn_num=1, state_diff={})
+    storage.commit_turn(
+        world_id,
+        1,
+        state_diff={},
+        context_data={
+            "scene_state": {"time": "夜", "location": "事务所", "present": "费莉西蒂"}
+        },
+    )
     storage.apply_storylet_patches(
         world_id,
         1,
         [{"op": "consume", "id": "s_visit"}],
     )
     data = storage.export_world(world_id)
+    assert "scene_notes" not in data
+    assert data["world"]["scene_state"]
+    assert data["world_storylets"][0]["scope"]
     assert len(data["world_storylets"]) == 2
     assert len(data["storylet_history"]) == 3
 
@@ -481,11 +660,46 @@ def test_export_import_roundtrip_keeps_storylets(storage, world_id):
     assert _cards_without_world(storage.list_storylets(target)) == _cards_without_world(
         storage.list_storylets(world_id)
     )
+    assert storage.get_scene_state(target) == {
+        "time": "夜",
+        "location": "事务所",
+        "present": "费莉西蒂",
+    }
     assert storage.get_storylet(target, "s_visit")["status"] == "consumed"
+    assert storage.get_storylet(target, "s_visit")["scope"] == "事务所"
     assert len(storage.export_world(target)["storylet_history"]) == 3
     # 导入后仍可按快照精确回档（存档内已有第 1 轮记录）
     storage.undo_turn(target, 1)
     assert storage.get_storylet(target, "s_visit")["status"] == "active"
+    assert storage.get_storylet(target, "s_visit")["scope"] == "事务所"
+    assert storage.get_scene_state(target) == {}
+
+
+def test_import_legacy_snapshot_ignores_scene_notes_and_defaults(
+    storage, world_id
+):
+    """旧存档多余 scene_notes 键静默忽略，缺失 scope/scene_state 自动补默认值。"""
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    data = storage.export_world(world_id)
+    data["scene_notes"] = [
+        {
+            "world_id": world_id,
+            "scene_key": "scene_0001",
+            "scene_name": "旧手记",
+            "base_note": "历史遗留",
+        }
+    ]
+    data["world"].pop("scene_state", None)
+    for row in data["world_storylets"]:
+        row.pop("scope", None)
+    data["world"]["active_scene_key"] = "scene_0001"
+    target = "world_storylets_legacy"
+    storage.import_world(data, target)
+    assert storage.list_storylets(target)
+    assert {r["scope"] for r in storage.list_storylets(target)} == {"全局"}
+    assert storage.get_scene_state(target) == {}
+    assert storage.get_world(target)["scene_state"] == {}
+    assert "scene_notes" not in storage.export_world(target)
 
 
 def test_import_legacy_snapshot_without_storylets(storage, world_id):

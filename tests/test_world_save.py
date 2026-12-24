@@ -208,95 +208,99 @@ async def test_adapter_save_list_and_load_save(storage, world_id, fake_llm, back
 
 
 # ====================================================================
-# 场景手记随存档往返（迁移 9）
+# 时空坐标与切片随存档往返（迁移 13）
 # ====================================================================
 
 
-def _seed_scene_note(storage, world_id) -> None:
-    """写入一份场景手记并设置活跃场景。"""
-    storage.upsert_scene_note(
+def _seed_scene_state_and_storylets(storage, world_id) -> None:
+    """写入当前时空坐标与带分组的切片。"""
+    storage.set_scene_state(
         world_id,
-        "scene_0001",
-        scene_name="玛丽家",
-        base_note="# 场景手记：玛丽家\n### 1. 场景风貌与公开陈设\n- 阴冷潮湿",
-        arrival_snapshot="双层木构旧宅，窗帘紧闭",
-        updated_at_turn=3,
+        {"time": "夜", "location": "玛丽家", "present": "费莉西蒂"},
     )
-    storage.set_active_scene_key(world_id, "scene_0001")
+    storage.seed_storylets(
+        world_id,
+        [
+            {
+                "id": "s_visit",
+                "title": "拜访玛丽家",
+                "when": "玩家抵达玛丽家",
+                "content": "窗帘紧闭，门廊里传来低语。",
+                "repeatable": False,
+                "scope": "玛丽家",
+            }
+        ],
+        turn_num=0,
+    )
 
 
-def test_export_import_roundtrip_keeps_scene_notes(storage, world_id):
-    """导出后改名导入：手记 6 列与活跃场景保真。"""
-    _seed_scene_note(storage, world_id)
+def test_export_import_roundtrip_keeps_scene_state_and_storylets(
+    storage, world_id
+):
+    """导出后改名导入：当前时空坐标与切片 scope 保真，旧场景表键不再出现。"""
+    _seed_scene_state_and_storylets(storage, world_id)
     data = storage.export_world(world_id)
-    assert data["scene_notes"][0]["scene_key"] == "scene_0001"
-    assert set(data["scene_notes"][0]) == {
-        "world_id",
-        "scene_key",
-        "scene_name",
-        "base_note",
-        "arrival_snapshot",
-        "updated_at_turn",
-    }
+    assert "scene_notes" not in data
+    assert data["world"]["scene_state"]
+    assert data["world_storylets"][0]["scope"] == "玛丽家"
 
     target = "world_scene_restored"
     storage.import_world(data, target)
 
-    note = storage.get_scene_note(target, "scene_0001")
-    assert note["scene_name"] == "玛丽家"
-    assert note["base_note"].startswith("# 场景手记：玛丽家")
-    assert note["arrival_snapshot"] == "双层木构旧宅，窗帘紧闭"
-    assert note["updated_at_turn"] == 3
-    assert "clues" not in note and "revealed_clues" not in note
-    assert storage.get_active_scene_key(target) == "scene_0001"
+    assert storage.get_scene_state(target) == {
+        "time": "夜",
+        "location": "玛丽家",
+        "present": "费莉西蒂",
+    }
+    card = storage.get_storylet(target, "s_visit")
+    assert card["scope"] == "玛丽家"
+    assert card["content"] == "窗帘紧闭，门廊里传来低语。"
 
 
-def test_import_ignores_legacy_scene_clue_keys(storage, world_id):
-    """旧存档 scene_notes 带 clues / revealed_clues 键时导入忽略，不报错不落库。"""
-    _seed_scene_note(storage, world_id)
+def test_import_legacy_snapshot_ignores_scene_notes_key(storage, world_id):
+    """旧存档带多余 scene_notes 键、缺 scene_state/scope 时静默兼容补默认值。"""
+    _seed_scene_state_and_storylets(storage, world_id)
     data = storage.export_world(world_id)
-    data["scene_notes"][0]["clues"] = [{"id": "clue_a"}]
-    data["scene_notes"][0]["revealed_clues"] = ["clue_a"]
+    data["scene_notes"] = [
+        {
+            "world_id": world_id,
+            "scene_key": "scene_0001",
+            "scene_name": "玛丽家",
+            "base_note": "旧手记底稿",
+            "arrival_snapshot": "双层木构旧宅",
+            "updated_at_turn": 3,
+        }
+    ]
+    data["world"].pop("scene_state", None)
+    for row in data["world_storylets"]:
+        row.pop("scope", None)
 
-    target = "world_scene_legacy_clues"
+    target = "world_scene_legacy"
     storage.import_world(data, target)
 
-    note = storage.get_scene_note(target, "scene_0001")
-    assert note is not None
-    assert "clues" not in note and "revealed_clues" not in note
-    assert note["scene_name"] == "玛丽家"
+    assert storage.get_scene_state(target) == {}
+    assert storage.get_world(target)["scene_state"] == {}
+    assert storage.get_storylet(target, "s_visit")["scope"] == "全局"
+    assert "scene_notes" not in storage.export_world(target)
 
 
-def test_import_legacy_snapshot_without_scene_notes(storage, world_id):
-    """四表格式旧存档（无 scene_notes 键）导入须容忍缺失，不抛错。"""
-    _seed_scene_note(storage, world_id)
-    data = storage.export_world(world_id)
-    data.pop("scene_notes")
-    data["world"].pop("active_scene_key", None)
-
-    target = "world_legacy_restore"
-    storage.import_world(data, target)
-
-    assert storage.list_scene_notes(target) == []
-    assert storage.get_active_scene_key(target) == ""
-
-
-async def test_save_restore_world_keeps_scene_notes(storage, world_id, backup_root):
-    """/world save 全量存档到 /world load -save 恢复：手记与活跃场景一并还原。"""
+async def test_save_restore_world_keeps_scene_state(storage, world_id, backup_root):
+    """/world save 全量存档到 /world load -save 恢复：坐标与分组一并还原。"""
     mem = FakeMemory(storage=storage)
     await _seed_world(storage, world_id, mem)
-    _seed_scene_note(storage, world_id)
-    ws.save_world(storage, mem, world_id, "s_scene")
+    _seed_scene_state_and_storylets(storage, world_id)
+    ws.save_world(storage, mem, world_id, "s_scene_state")
 
     from src.memory.worker import delete_world
 
     await delete_world(storage, mem, world_id)
 
-    restored = "world_scene_from_backup"
-    await ws.restore_world(storage, mem, None, restored, "s_scene")
+    restored = "world_scene_state_from_backup"
+    await ws.restore_world(storage, mem, None, restored, "s_scene_state")
 
-    note = storage.get_scene_note(restored, "scene_0001")
-    assert note is not None
-    assert note["base_note"].startswith("# 场景手记：玛丽家")
-    assert "clues" not in note and "revealed_clues" not in note
-    assert storage.get_active_scene_key(restored) == "scene_0001"
+    assert storage.get_scene_state(restored) == {
+        "time": "夜",
+        "location": "玛丽家",
+        "present": "费莉西蒂",
+    }
+    assert storage.get_storylet(restored, "s_visit")["scope"] == "玛丽家"

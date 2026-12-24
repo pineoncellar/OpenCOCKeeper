@@ -275,3 +275,51 @@ def test_migration_adds_global_recap_to_old_db(tmp_path):
     s.ensure_world(wid, module_name="test_module.docx")
     assert s.get_world(wid)["global_recap"] == ""
     assert s.get_world(wid)["module_name"] == "test_module.docx"
+
+
+# ====================================================================
+# 迁移 13：移除旧场景表、scene_state 列与旧存档兼容导入
+# ====================================================================
+
+
+def test_migration_13_drops_scene_notes_and_adds_scene_state(tmp_path):
+    """迁移 13 从 12 版旧库平滑升级：旧场景表移除，时空坐标列默认空字典。"""
+    db = Database(tmp_path / "v12.db")
+    db.migrate(MIGRATIONS[:12])
+    assert db.user_version() == 12
+    s = Storage(db=db)
+    assert db.user_version() == 13
+    conn = db.connect()
+    tables = {
+        r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    world_cols = {r[1] for r in conn.execute("PRAGMA table_info(world_state)")}
+    storylet_cols = {
+        r[1] for r in conn.execute("PRAGMA table_info(world_storylets)")
+    }
+    conn.close()
+    assert "scene_notes" not in tables
+    assert "scene_state" in world_cols
+    assert "scope" in storylet_cols
+
+    wid = make_world_id(900, "migrated13")
+    s.ensure_world(wid, module_name="test_module.docx")
+    assert s.get_world(wid)["scene_state"] == {}
+    assert s.get_scene_state(wid) == {}
+
+
+def test_import_legacy_world_data_defaults(storage, world_id):
+    """兼容旧存档 JSON：忽略多余 scene_notes 键，补 scope 与 scene_state 默认值。"""
+    storage.seed_storylets(world_id, [{"id": "s_old", "when": "旧卡", "content": "旧文"}])
+    data = storage.export_world(world_id)
+    data["scene_notes"] = [{"scene_key": "scene_0001", "base_note": "旧手记"}]
+    data["world"].pop("scene_state", None)
+    for row in data["world_storylets"]:
+        row.pop("scope", None)
+    target = make_world_id(900, "legacy_import")
+    storage.import_world(data, target)
+    assert storage.get_world(target)["scene_state"] == {}
+    assert storage.get_scene_state(target) == {}
+    assert storage.get_storylet(target, "s_old")["scope"] == "全局"

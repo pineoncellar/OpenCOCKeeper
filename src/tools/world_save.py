@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """
 @File     :   world_save.py
-@Desc     :   世界全量存档/恢复——SQLite 四表 + RAG 记忆（含向量）+ trace 目录
+@Desc     :   世界全量存档/恢复——SQLite 全表（含当前时空坐标与 Storylets）+ RAG 记忆（含向量）+ trace 目录
 @Note     :   存档目录 data/backups/<原world_id>/<存档名>/：
-               meta.json（元信息）/ world.json（四表原始行）/ rag.json（记忆点 id+向量+payload）
+               meta.json（元信息）/ world.json（全表原始行）/ rag.json（记忆点 id+向量+payload）
               / trace/（logs/traces/<world_id>/ 的拷贝）。
               恢复允许改名（世界名任意），目标世界已存在则先删除覆盖（走 worker.delete_world
               编排保证 SQLite/RAG/trace 一并清理）；存档名仅字母/数字/下划线/连字符/中文。
+              旧场景手记表已移除不再统计，兼容导入含旧键或缺失 scope / scene_state 的存档。
               供适配器 /world save|load -save 命令与 WebUI 复用。
 """
 
@@ -85,8 +86,9 @@ def _find_save(save_name: str) -> Optional[Path]:
 def save_world(storage, memory, world_id: str, save_name: str) -> Dict[str, Any]:
     """全量备份世界到 data/backups/<world_id>/<save_name>/，返回元信息。
 
-    导出 SQLite 四表（world.json）+ RAG 记忆含向量（rag.json）+ trace 目录
-    （trace/）+ 元信息（meta.json）。存档名已存在或非法抛 ValueError。
+    导出 SQLite 全表（world.json，含 scene_state 与 storylets）+ RAG 记忆含
+    向量（rag.json）+ trace 目录（trace/）+ 元信息（meta.json）；counts 不再
+    统计已下线的旧场景手记表。存档名已存在或非法抛 ValueError。
     """
     err = validate_save_name(save_name)
     if err:
@@ -166,8 +168,8 @@ async def restore_world(storage, memory, worker, world_id: str, save_name: str) 
     """从存档恢复到目标世界 world_id（允许改名；目标已存在则先删除覆盖）。
 
     顺序：目标已存在 -> delete_world 编排清 SQLite+RAG+trace；storage.import_world
-    重建四表（world_id 改写）；memory.import_rag 重建记忆（隔离键改写）；
-    trace 目录拷回。存档不存在抛 FileNotFoundError。
+    重建全表（world_id 改写，兼容旧存档多余场景手记键与缺省坐标）；memory.import_rag
+    重建记忆（隔离键改写）；trace 目录拷回。存档不存在抛 FileNotFoundError。
     """
     src = _find_save(save_name)
     if src is None:

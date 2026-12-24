@@ -52,7 +52,7 @@ def _worker(request: web.Request):
 
 
 async def api_list_worlds(request: web.Request) -> web.Response:
-    """列出所有世界：world_id / status / module_name / global_recap 摘要 / 实体数。"""
+    """列出所有世界：world_id / status / module_name / global_recap 摘要 / 当前时空 / 切片统计。"""
     storage = _storage(request)
     status = request.query.get("status")
     worlds = storage.list_worlds(status=status) if status else storage.list_worlds()
@@ -60,10 +60,7 @@ async def api_list_worlds(request: web.Request) -> web.Response:
     for w in worlds:
         w_id = w["world_id"]
         entities = storage.get_entities(w_id)
-        notes = storage.list_scene_notes(w_id)
         storylets = storage.list_storylets(w_id)
-        active = w.get("active_scene_key") or ""
-        current = next((n for n in notes if n["scene_key"] == active), None)
         result.append(
             {
                 "world_id": w_id,
@@ -73,12 +70,9 @@ async def api_list_worlds(request: web.Request) -> web.Response:
                 "table_profile": (w.get("table_profile") or "")[:120],
                 "entity_count": len(entities),
                 "player_ids": w.get("player_ids") or [],
-                # 场景手记（迁移 9）：当前活跃场景名 + 手记数 + 底稿摘要
-                "active_scene_key": active,
-                "scene_name": (current or {}).get("scene_name", ""),
-                "scene_count": len(notes),
-                "scene_note": ((current or {}).get("base_note") or "")[:120],
-                # 动态 Storylets（迁移 11）：活跃切片数与池总量
+                # 当前时空坐标（迁移 13）：时间 / 地点 / 在场，缺省空串
+                "scene_state": _scene_state_payload(w.get("scene_state")),
+                # 动态 Storylets：活跃切片数与池总量
                 "storylet_active_count": sum(
                     1 for s in storylets if s.get("status") == "active"
                 ),
@@ -89,7 +83,7 @@ async def api_list_worlds(request: web.Request) -> web.Response:
 
 
 async def api_get_world(request: web.Request) -> web.Response:
-    """单个世界详情：全量字段 + 最近一轮摘要。"""
+    """单个世界详情：全量字段 + 当前时空坐标 + 切片池 + 最近一轮摘要。"""
     storage = _storage(request)
     w_id = request.match_info["id"]
     world = storage.get_world(w_id)
@@ -97,9 +91,13 @@ async def api_get_world(request: web.Request) -> web.Response:
         return _err(404, "WorldNotFound", f"世界不存在: {w_id}")
     recent = storage.get_recent_turns(w_id, limit=1)
     world["recent_summary"] = _turn_summary(recent[-1]) if recent else None
-    # 全量场景手记，供数据剖析器查看
-    world["scene_notes"] = storage.list_scene_notes(w_id)
-    world["storylets"] = storage.list_storylets(w_id)
+    storylets = storage.list_storylets(w_id)
+    world["scene_state"] = _scene_state_payload(world.get("scene_state"))
+    world["storylets"] = storylets
+    world["storylet_active_count"] = sum(
+        1 for s in storylets if s.get("status") == "active"
+    )
+    world["storylet_total_count"] = len(storylets)
     return web.json_response({"world": world})
 
 
@@ -271,6 +269,16 @@ async def api_delete_world(request: web.Request) -> web.Response:
 # ====================================================================
 # 内部工具
 # ====================================================================
+
+
+def _scene_state_payload(raw: Any) -> dict:
+    """当前时空坐标统一输出 time / location / present 三字段。"""
+    state = raw if isinstance(raw, dict) else {}
+    return {
+        "time": str(state.get("time") or ""),
+        "location": str(state.get("location") or ""),
+        "present": str(state.get("present") or ""),
+    }
 
 
 def _turn_summary(turn: dict) -> dict:

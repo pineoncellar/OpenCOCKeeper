@@ -2,12 +2,14 @@
 """
 @File     :   schema.py
 @Desc     :   存储层建表 DDL 迁移，经 db.migrate() 按 user_version 顺序应用
-@Note     :   单库多世界；entities/recent_turns/chat_history_all/scene_notes 均外键关联
+@Note     :   单库多世界；entities/recent_turns/chat_history_all/world_storylets 等均外键关联
              world_state，ON DELETE CASCADE 保证删世界时级联清理，杜绝孤儿数据；
              迁移 1 为 world_state 补充 global_recap 宏观前情提要列；
              迁移 9 与迁移 10 为 callable（ALTER 无 IF NOT EXISTS，需先 PRAGMA 预检）；
              迁移 11 新增 world_storylets 动态切片池与 storylet_history 快照日志；
-             迁移 12 重建 scene_notes 为 6 列，彻底移除 clues 与 revealed_clues
+             迁移 12 重建 scene_notes 为 6 列，彻底移除 clues 与 revealed_clues；
+             迁移 13 移除 scene_notes 旧表，为 world_storylets 补 scope 分组列、
+             为 world_state 补 scene_state 当前时空坐标列
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ from ..core.db import Migration
 
 
 # ====================================================================
-# 迁移 9：场景手记表 + 活跃场景软状态
+# 迁移 9：历史场景手记表 + 活跃场景软状态（表已于迁移 13 移除，旧列停用）
 # ====================================================================
 
 
@@ -27,9 +29,10 @@ def _migrate_scene_notes(conn: sqlite3.Connection) -> None:
 
     历史迁移：原建表含 clues / revealed_clues 两列，迁移 12 已重建为 6 列并移除
     state_diff 第四分区 scene_clues；此处保留原建表以兼容老库按序升级。
-    active_scene_key 对齐 combat_runtime 范式——程序权威软状态，整块读写、
-    不进 state_diff；因 ALTER TABLE 无 IF NOT EXISTS，先 PRAGMA 预检以兼容
-    已手动补过列的旧库（否则每次启动都抛 duplicate column name）。
+    active_scene_key 对齐 combat_runtime 范式，原为程序权威软状态、不进 state_diff；
+    迁移 13 后业务读写彻底停用，仅保留历史列兼容老库按序升级。因 ALTER TABLE 无
+    IF NOT EXISTS，先 PRAGMA 预检以兼容已手动补过列的旧库（否则每次启动都抛
+    duplicate column name）。
     """
     conn.execute(
         """
@@ -169,6 +172,35 @@ def _migrate_drop_scene_clues(conn: sqlite3.Connection) -> None:
     )
 
 
+# 迁移 13：移除 scene_notes 旧表，补齐 scope 与 scene_state 列
+# ============================================
+
+
+def _migrate_minimal_harness(conn: sqlite3.Connection) -> None:
+    """移除 scene_notes 旧表并补齐切片分组与时空坐标列。
+
+    历史迁移 9 / 12 保留不动，保证新老库按 0→13 顺序平滑升级；
+    本迁移所有 DDL 都先做 PRAGMA 预检或 IF NOT EXISTS，重复执行保持幂等。
+    """
+    storylet_cols = {
+        row[1] for row in conn.execute("PRAGMA table_info(world_storylets)")
+    }
+    if "scope" not in storylet_cols:  # 状态：残留库预检，已存在则跳过 ALTER
+        conn.execute(
+            "ALTER TABLE world_storylets ADD COLUMN scope TEXT NOT NULL DEFAULT '全局'"
+        )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_world_storylets_scope "
+        "ON world_storylets(world_id, status, scope)"
+    )
+    world_cols = {row[1] for row in conn.execute("PRAGMA table_info(world_state)")}
+    if "scene_state" not in world_cols:  # 状态：残留库预检，已存在则跳过 ALTER
+        conn.execute(
+            "ALTER TABLE world_state ADD COLUMN scene_state TEXT NOT NULL DEFAULT '{}'"
+        )
+    conn.execute("DROP TABLE IF EXISTS scene_notes")  # 状态：旧场景手记表彻底退场
+
+
 # 迁移脚本：每个元素是一组单条 SQL 语句或一个 callable(conn)，列表索引即 schema 版本号
 # 新迁移只能 append 到本列表**末尾**——序号有断档（迁移 7 被已回退的设计占用），
 # 插空档会让既有库（版本号已推进）永远不执行该迁移
@@ -276,7 +308,7 @@ MIGRATIONS: list[Migration] = [
         "ALTER TABLE world_state ADD COLUMN combat_runtime TEXT NOT NULL DEFAULT '{}'",
     ],
     # 迁移 9：scene_notes 场景手记表 + world_state.active_scene_key 活跃场景软状态
-    # （callable，内部 CREATE IF NOT EXISTS 与 PRAGMA 预检，见文件上方 _migrate_scene_notes）
+    # （历史结构，迁移 13 已移除表并停用该列；callable 内部 PRAGMA 预检见 _migrate_scene_notes）
     _migrate_scene_notes,
     # 迁移 10：world_state.table_profile 玩家风格侧写（后台双轨固化写回的自然语言侧写）
     # （callable，内部先 PRAGMA 预检再 ALTER，见文件上方 _migrate_table_profile）
@@ -287,4 +319,7 @@ MIGRATIONS: list[Migration] = [
     # 迁移 12：scene_notes 重建移除 clues / revealed_clues 两列
     # （callable，内部 PRAGMA 预检与重建表，见文件上方 _migrate_drop_scene_clues）
     _migrate_drop_scene_clues,
+    # 迁移 13：移除 scene_notes，world_storylets.scope 分组列与 world_state.scene_state 列
+    # （callable，内部 PRAGMA 预检与 DROP TABLE IF EXISTS，见文件上方 _migrate_minimal_harness）
+    _migrate_minimal_harness,
 ]

@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """
 @File     :   storage.py
-@Desc     :   存储层门面：7 张表的 CRUD（四表 + scene_notes 场景手记 + world_storylets 切片池
-             + storylet_history 快照日志）+ 轮次回档 + 历史冷备
+@Desc     :   存储层门面：核心表 CRUD（世界/实体/轮次/历史冷备 + world_storylets 切片池
+             + storylet_history 快照日志）+ 时空坐标回档 + 全量导出导入
 @Note     :   红线：所有方法强制显式 world_id，绝不接受窗口/会话 id；
              JSON 列统一经 core.json 编解码；undo 依赖 state_diff 取反后原子应用
+             （scene_state 走 context_data.prev_scene_state 精确回档，不进 state_diff）
 """
 
 from __future__ import annotations
@@ -30,8 +31,17 @@ from .schema import MIGRATIONS
 _NUMERIC_COLUMNS = frozenset({"hp", "hp_max", "mp", "mp_max", "san", "san_max"})
 _JSON_COLUMNS = frozenset({"attributes_and_skills", "inventory", "tags", "background"})
 _TEXT_COLUMNS = frozenset({"type", "name", "occupation"})
-_WORLD_JSON_FIELDS = frozenset({"player_ids", "global_flags", "combat_runtime"})
-_WORLD_TEXT_FIELDS = frozenset({"game_phase", "global_recap", "table_profile"})
+
+# 世界行显式列清单：跳过迁移 9 遗留的旧活跃场景列，业务只读写当前时空坐标
+_WORLD_COLUMNS = (
+    "world_id", "player_ids", "game_phase", "global_flags", "created_at",
+    "global_recap", "module_name", "status", "combat_runtime", "table_profile",
+    "scene_state",
+)
+
+# 当前时空坐标固定三字段（时间/地点/在场），未知键统一忽略
+_SCENE_STATE_FIELDS = ("time", "location", "present")
+_DEFAULT_SCOPE = "全局"
 
 # 世界生命周期状态：ACTIVE 可游玩 / ARCHIVED 已结团归档（只读、Worker 跳过）
 WORLD_STATUS_ACTIVE = "ACTIVE"
@@ -50,11 +60,41 @@ logger = get_logger(__name__)
 # ============================================
 
 
+def _normalize_scope(value: Any, default: str = _DEFAULT_SCOPE) -> str:
+    """分组名清洗：去首尾空白，空串或非字符串回落默认分组。"""
+    text = str(value or "").strip()
+    return text or default
+
+
+def _decode_scene_state(raw: Any) -> dict:
+    """解析 scene_state：非法或空串容错返回 {}，非 dict 也视为空。"""
+    parsed = cjson.loads_or(raw, {})
+    if not isinstance(parsed, dict):
+        return {}
+    return parsed
+
+
+def _normalize_scene_state(
+    value: Any, base: Optional[dict] = None
+) -> Dict[str, str]:
+    """按三字段合并并规范化场景坐标，未知键忽略、值统一为短字符串。"""
+    incoming = value if isinstance(value, dict) else {}
+    current = base if isinstance(base, dict) else {}
+    merged: Dict[str, str] = {}
+    for key in _SCENE_STATE_FIELDS:
+        if key in incoming:
+            merged[key] = str(incoming.get(key) or "").strip()
+        else:
+            merged[key] = str(current.get(key) or "").strip()
+    return merged
+
+
 def _decode_world(row: sqlite3.Row) -> dict:
     result = dict(row)
     result["player_ids"] = cjson.loads_or(result.get("player_ids")) or []
     result["global_flags"] = cjson.loads_or(result.get("global_flags")) or {}
     result["combat_runtime"] = cjson.loads_or(result.get("combat_runtime")) or {}
+    result["scene_state"] = _decode_scene_state(result.get("scene_state"))
     return result
 
 
@@ -73,9 +113,10 @@ def _decode_turn(row: sqlite3.Row) -> dict:
 
 
 def _decode_storylet(row: sqlite3.Row) -> dict:
-    """Storylet 行解码：repeatable 整数列还原为 bool。"""
+    """Storylet 行解码：repeatable 整数列还原为 bool，scope 缺省归一为全局。"""
     result = dict(row)
     result["repeatable"] = bool(result.get("repeatable"))
+    result["scope"] = _normalize_scope(result.get("scope"))
     return result
 
 
@@ -133,7 +174,6 @@ class Storage:
         global_flags: Optional[Dict[str, Any]] = None,
         global_recap: str = "",
         status: str = WORLD_STATUS_ACTIVE,
-        active_scene_key: str = "",
         table_profile: str = "",
     ) -> dict:
         """确保世界存在（不存在则创建），返回当前世界状态。
@@ -143,7 +183,7 @@ class Storage:
         缺省/空串/文件不存在一律抛 ModuleFileMissingError 且世界不创建
         （文件校验在事务前）；已存在的世界保持 INSERT OR IGNORE 幂等语义，
         换绑走 update_world。combat_runtime 战场切片为软状态，新建世界默认为空；
-        table_profile 为玩家风格侧写初始文本，缺省空串。
+        table_profile 为玩家风格侧写初始文本，缺省空串；scene_state 缺省空坐标。
         """
         from ..module.loader import resolve as resolve_module
         resolve_module(module_name)  # 强制必填：非空 + 白名单 + 文件存在  # 状态：绑定校验
@@ -153,8 +193,8 @@ class Storage:
             conn.execute(
                 "INSERT OR IGNORE INTO world_state "
                 "(world_id, player_ids, game_phase, global_flags, global_recap, module_name, "
-                "status, active_scene_key, table_profile) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "status, table_profile) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     world_id,
                     cjson.dumps(player_ids or []),
@@ -163,7 +203,6 @@ class Storage:
                     global_recap,
                     module_name,
                     status,
-                    active_scene_key or "",
                     table_profile or "",
                 ),
             )
@@ -177,7 +216,8 @@ class Storage:
         """读取世界状态；不存在返回 None。"""
         with self._db.read() as conn:
             row = conn.execute(
-                "SELECT * FROM world_state WHERE world_id = ?", (world_id,)
+                f"SELECT {', '.join(_WORLD_COLUMNS)} FROM world_state WHERE world_id = ?",
+                (world_id,),
             ).fetchone()
         return _decode_world(row) if row else None
 
@@ -186,7 +226,7 @@ class Storage:
 
         供 Worker 扫描只处理 ACTIVE 世界、归档世界静默跳过。
         """
-        query = "SELECT * FROM world_state"
+        query = f"SELECT {', '.join(_WORLD_COLUMNS)} FROM world_state"
         params: List[Any] = []
         if status is not None:
             query += " WHERE status = ?"
@@ -207,8 +247,8 @@ class Storage:
         global_recap: Optional[str] = None,
         status: Optional[str] = None,
         combat_runtime: Optional[Dict[str, Any]] = None,
-        active_scene_key: Optional[str] = None,
         table_profile: Optional[str] = None,
+        scene_state: Optional[Dict[str, Any]] = None,
     ) -> dict:
         """部分更新世界状态；传入 None 的字段保持不变。
 
@@ -217,7 +257,8 @@ class Storage:
         传空串可主动清空，传 None 表示本次不改动；status 传值须为
         ACTIVE/ARCHIVED 之一，终局收尾据此把世界置为归档；
         combat_runtime 传 dict 即整体覆写战场切片（软状态，仅读取覆盖不参与回档）；
-        table_profile 传字符串（含空串）即更新玩家风格侧写，传 None 不改动。
+        table_profile 传字符串（含空串）即更新玩家风格侧写，传 None 不改动；
+        scene_state 传 dict 即规范化覆写当前时空坐标，传 None 不改动。
         """
         self._require_world(world_id)
         from ..module.loader import resolve as resolve_module
@@ -249,14 +290,14 @@ class Storage:
         if combat_runtime is not None:
             sets.append("combat_runtime = ?")
             params.append(cjson.dumps(combat_runtime))
-        if active_scene_key is not None:
-            # 传空串表示清空（玩家处于无场景概念的过渡态）
-            sets.append("active_scene_key = ?")
-            params.append(active_scene_key or "")
         if table_profile is not None:
             # 状态：传空串表示清空侧写；None 已在上面跳过，保持原值不动
             sets.append("table_profile = ?")
             params.append(table_profile)
+        if scene_state is not None:
+            state = _normalize_scene_state(scene_state, self.get_scene_state(world_id))
+            sets.append("scene_state = ?")
+            params.append(cjson.dumps(state))
         if sets:
             params.append(world_id)
             with self._db.transaction() as conn:
@@ -278,87 +319,104 @@ class Storage:
         return self.get_world(world_id)
 
     # ============================================
-    # 场景手记与活跃场景
+    # 当前时空坐标（2 行 scene_state，不进 state_diff）
     # ============================================
 
-    def get_scene_note(self, world_id: str, scene_key: str) -> Optional[dict]:
-        """读取单个场景手记；不存在返回 None。"""
-        with self._db.read() as conn:
-            row = conn.execute(
-                "SELECT * FROM scene_notes WHERE world_id = ? AND scene_key = ?",
-                (world_id, scene_key),
-            ).fetchone()
-        return dict(row) if row else None
-
-    def list_scene_notes(self, world_id: str) -> List[dict]:
-        """列出某世界全部场景手记（按 scene_key 升序，导出与 Inspector 用）。"""
-        with self._db.read() as conn:
-            rows = conn.execute(
-                "SELECT * FROM scene_notes WHERE world_id = ? ORDER BY scene_key",
-                (world_id,),
-            ).fetchall()
-        return [dict(r) for r in rows]
-
-    def upsert_scene_note(
-        self,
-        world_id: str,
-        scene_key: str,
-        *,
-        scene_name: str = "",
-        base_note: str = "",
-        arrival_snapshot: str = "",
-        updated_at_turn: int = 0,
-    ) -> dict:
-        """写入/刷新场景手记的 6 列数据（场景名、底稿、到达快照与更新轮次）。"""
-        if not scene_key:
-            raise ValueError("scene_key 不能为空")  # 状态：空 key 会写出无法被指向的孤儿行
-        self._require_world(world_id)
-        with self._db.transaction() as conn:
-            conn.execute(
-                "INSERT INTO scene_notes "
-                "(world_id, scene_key, scene_name, base_note, arrival_snapshot, "
-                "updated_at_turn) VALUES (?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(world_id, scene_key) DO UPDATE SET "
-                "scene_name = excluded.scene_name, base_note = excluded.base_note, "
-                "arrival_snapshot = excluded.arrival_snapshot, "
-                "updated_at_turn = excluded.updated_at_turn",
-                (
-                    world_id,
-                    scene_key,
-                    scene_name,
-                    base_note,
-                    arrival_snapshot,
-                    int(updated_at_turn),
-                ),
-            )
-        return self.get_scene_note(world_id, scene_key)
-
-    def get_active_scene_key(self, world_id: str) -> str:
-        """读取世界当前活跃场景标识；无场景概念（路途/时间跳跃）时为空串。"""
+    def get_scene_state(self, world_id: str) -> dict:
+        """读取世界当前时空坐标；无世界或未设置返回 {}。"""
         world = self.get_world(world_id)
-        return (world or {}).get("active_scene_key") or ""
+        state = (world or {}).get("scene_state") or {}
+        return state if isinstance(state, dict) else {}
 
-    def set_active_scene_key(self, world_id: str, key: str) -> dict:
-        """整体覆写活跃场景软状态（对齐 combat_runtime：不进 state_diff、不参与回档取反）。"""
-        return self.update_world(world_id, active_scene_key=key or "")
+    def set_scene_state(self, world_id: str, scene_state: dict) -> dict:
+        """合并写入当前时空坐标，仅保留 time / location / present 三字段。"""
+        current = self.get_scene_state(world_id)
+        merged = _normalize_scene_state(scene_state, current)
+        return self.update_world(world_id, scene_state=merged)
 
     # ============================================
     # 动态 Storylets 切片池与精确回档
     # ============================================
 
     def list_storylets(
-        self, world_id: str, *, status: Optional[str] = None
+        self,
+        world_id: str,
+        status: Optional[str] = None,
+        scope: Optional[str] = None,
     ) -> List[dict]:
-        """列出某世界切片池（按 updated_at_turn ASC, id ASC），可按状态筛选。"""
+        """列出某世界切片池（按 updated_at_turn ASC, id ASC），可按状态/分组筛选。"""
         sql = "SELECT * FROM world_storylets WHERE world_id = ?"
         params: List[Any] = [world_id]
         if status is not None:
             sql += " AND status = ?"
             params.append(status)
+        if scope is not None and str(scope).strip():
+            sql += " AND scope = ?"
+            params.append(_normalize_scope(scope))
         sql += " ORDER BY updated_at_turn ASC, id ASC"
         with self._db.read() as conn:
             rows = conn.execute(sql, params).fetchall()
         return [_decode_storylet(r) for r in rows]
+
+    def get_storylets_by_ids(
+        self, world_id: str, ids: List[str]
+    ) -> List[dict]:
+        """按 ID 列表批量读取切片，返回按输入顺序去重后的已存在行。"""
+        ordered: List[str] = []
+        for item in ids or []:
+            sid = str(item or "").strip()
+            if sid and sid not in ordered:
+                ordered.append(sid)
+        if not ordered:
+            return []
+        placeholders = ",".join("?" * len(ordered))
+        with self._db.read() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM world_storylets WHERE world_id = ? "
+                f"AND id IN ({placeholders})",
+                [world_id, *ordered],
+            ).fetchall()
+        by_id = {str(r["id"]): _decode_storylet(r) for r in rows}
+        return [by_id[sid] for sid in ordered if sid in by_id]
+
+    def search_storylets(
+        self,
+        world_id: str,
+        *,
+        scope: Optional[str] = None,
+        query: Optional[str] = None,
+        status: Optional[str] = "active",
+        limit: int = 30,
+    ) -> List[dict]:
+        """本地毫秒级检索切片：按状态/分组过滤，query 匹配 ID/标题/条件/正文。"""
+        if limit is not None and int(limit) <= 0:
+            return []
+        sql = "SELECT * FROM world_storylets WHERE world_id = ?"
+        params: List[Any] = [world_id]
+        if status is not None:
+            sql += " AND status = ?"
+            params.append(status)
+        if scope is not None and str(scope).strip():
+            sql += " AND scope = ?"
+            params.append(_normalize_scope(scope))
+        sql += " ORDER BY updated_at_turn ASC, id ASC"
+        with self._db.read() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        needle = str(query or "").strip().lower()
+        result: List[dict] = []
+        for row in rows:
+            card = _decode_storylet(row)
+            if needle:
+                haystack = " ".join(
+                    str(card.get(field) or "")
+                    for field in ("id", "title", "when_cond", "content", "scope")
+                ).lower()
+                if needle not in haystack:
+                    continue
+            result.append(card)
+            if limit is not None and len(result) >= max(int(limit), 0):
+                break
+        return result
 
     def get_storylet(self, world_id: str, storylet_id: str) -> Optional[dict]:
         """读取单个切片；不存在返回 None。"""
@@ -374,8 +432,9 @@ class Storage:
     ) -> int:
         """开局克隆模组模板卡到世界池，幂等并返回实际插入条数。
 
-        忽略缺 id 或 when/when_cond 为空的脏项；实际插入的卡同事务写入一条
-        prev_row_json=NULL 的快照，使开场异常 undo_turn(world_id, 0) 能清干净。
+        忽略缺 id 或 when/when_cond 为空的脏项；scope 缺省回落为全局；
+        实际插入的卡同事务写入一条 prev_row_json=NULL 的快照，使开场异常
+        undo_turn(world_id, 0) 能清干净。
         """
         self._require_world(world_id)
         inserted = 0
@@ -390,11 +449,12 @@ class Storage:
                 title = str(item.get("title") or "").strip()
                 content = str(item.get("content") or "").strip()
                 repeatable = self._coerce_repeatable(item.get("repeatable"))
+                scope = _normalize_scope(item.get("scope"))
                 cur = conn.execute(
                     "INSERT OR IGNORE INTO world_storylets "
                     "(world_id, id, title, when_cond, content, repeatable, status, "
-                    "source, updated_at_turn) "
-                    "VALUES (?, ?, ?, ?, ?, ?, 'active', 'module', ?)",
+                    "source, updated_at_turn, scope) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'active', 'module', ?, ?)",
                     (
                         world_id,
                         storylet_id,
@@ -403,6 +463,7 @@ class Storage:
                         content,
                         repeatable,
                         int(turn_num),
+                        scope,
                     ),
                 )
                 if cur.rowcount <= 0:
@@ -504,11 +565,12 @@ class Storage:
                         skipped.append({**entry, "reason": "duplicate_id"})
                         continue
                     repeatable = self._coerce_repeatable(patch.get("repeatable"))
+                    scope = _normalize_scope(patch.get("scope"))
                     conn.execute(
                         "INSERT INTO world_storylets "
                         "(world_id, id, title, when_cond, content, repeatable, "
-                        "status, source, updated_at_turn) "
-                        "VALUES (?, ?, ?, ?, ?, ?, 'active', 'dynamic', ?)",
+                        "status, source, updated_at_turn, scope) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 'active', 'dynamic', ?, ?)",
                         (
                             world_id,
                             storylet_id,
@@ -517,6 +579,7 @@ class Storage:
                             content,
                             repeatable,
                             int(turn_num),
+                            scope,
                         ),
                     )
                     conn.execute(
@@ -577,6 +640,9 @@ class Storage:
                     if "repeatable" in patch:
                         sets.append("repeatable = ?")
                         params.append(self._coerce_repeatable(patch.get("repeatable")))
+                    if str(patch.get("scope") or "").strip():
+                        sets.append("scope = ?")
+                        params.append(_normalize_scope(patch.get("scope")))
                     # 状态：update 不允许改 status，状态流转只能走 consume/retire
                     params.extend([world_id, storylet_id])
                     conn.execute(
@@ -642,7 +708,7 @@ class Storage:
             conn.execute(
                 "INSERT OR REPLACE INTO world_storylets "
                 "(world_id, id, title, when_cond, content, repeatable, status, "
-                "source, updated_at_turn) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "source, updated_at_turn, scope) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     world_id,
                     str(snapshot.get("id") or row["storylet_id"]),
@@ -653,6 +719,7 @@ class Storage:
                     snapshot.get("status", "active"),
                     snapshot.get("source", "module"),
                     int(snapshot.get("updated_at_turn", 0) or 0),
+                    _normalize_scope(snapshot.get("scope")),
                 ),
             )
         conn.execute(
@@ -872,16 +939,38 @@ class Storage:
         *,
         state_diff: Optional[dict] = None,
         context_data: Optional[Dict[str, Any]] = None,
+        scene_state: Optional[Dict[str, Any]] = None,
     ) -> dict:
-        """单事务内应用 state_diff 并写入轮次记录（合并提交协调器唯一落库入口）。
+        """单事务内应用 state_diff、场景时空变更并写入轮次记录。
 
         与 append_turn 的差异：本方法把「应用 diff」与「写轮次」放同一事务，
         保证一轮变更与回档记录原子一致，崩溃不留半截状态；空 diff 也允许。
+        context_data 携带 scene_state（或显式传 scene_state）时，同事务把变更前
+        的旧 scene_state 精确记入 context_data["prev_scene_state"] 并更新世界坐标，
+        不侵入 state_diff 三分区。
         """
         self._require_world(world_id)
         diff = state_diff or {}
+        ctx = dict(context_data or {})
+        scene_patch = scene_state if scene_state is not None else ctx.get("scene_state")
+        scene_update = isinstance(scene_patch, dict) and (
+            scene_state is not None or "scene_state" in ctx
+        )
         turn_id = make_turn_id(world_id, turn_num)
         with self._db.transaction() as conn:
+            if scene_update:
+                row = conn.execute(
+                    "SELECT scene_state FROM world_state WHERE world_id = ?",
+                    (world_id,),
+                ).fetchone()
+                prev_state = _decode_scene_state(row["scene_state"] if row else "{}")
+                merged = _normalize_scene_state(scene_patch, prev_state)
+                ctx["prev_scene_state"] = prev_state
+                ctx["scene_state"] = scene_patch
+                conn.execute(
+                    "UPDATE world_state SET scene_state = ? WHERE world_id = ?",
+                    (cjson.dumps(merged), world_id),
+                )  # 状态：同事务记录旧时空并写入新坐标
             if diff:
                 self._apply_diff(conn, world_id, diff)  # 状态：应用本轮变更
             try:
@@ -892,7 +981,7 @@ class Storage:
                         world_id,
                         turn_id,
                         turn_num,
-                        cjson.dumps(context_data or {}),
+                        cjson.dumps(ctx),
                         cjson.dumps(diff),
                     ),
                 )
@@ -1006,6 +1095,7 @@ class Storage:
         """回档指定轮次：取反该轮 state_diff 原子应用，再删除该轮记录。
 
         返回被撤销的轮次信息；该轮已被窗口裁剪时抛 TurnNotFoundError。
+        context_data 含 prev_scene_state 时同事务精确恢复旧时空坐标。
         """
         turn = self.get_turn(world_id, turn_num)
         if turn is None:
@@ -1017,6 +1107,7 @@ class Storage:
         with self._db.transaction() as conn:
             self._apply_diff(conn, world_id, reverse)  # 状态：应用反向 diff
             self._rollback_storylets(conn, world_id, turn_num, exact_turn=True)  # 状态：回放切片快照
+            self._restore_scene_state(conn, world_id, turn)  # 状态：精确恢复旧时空坐标
             conn.execute(  # 状态：删除已撤销轮次
                 "DELETE FROM recent_turns WHERE world_id = ? AND turn_num = ?",
                 (world_id, turn_num),
@@ -1030,6 +1121,8 @@ class Storage:
         原子单元——先校验目标轮次存在（窗口裁剪后缺失抛 TurnNotFoundError），
         再在同一事务内倒序应用各轮反向 diff 并批量删除记录，避免循环撤销中途
         失败留下部分撤销的脏状态；返回被撤销轮次（按 turn_num 升序）。
+        被撤销轮次中最早一条 scene_state 变更的 prev_scene_state 即区间起点，
+        据此一次性精确恢复旧时空坐标。
         """
         if self.get_turn(world_id, turn_num) is None:
             raise TurnNotFoundError(
@@ -1053,11 +1146,31 @@ class Storage:
             self._rollback_storylets(
                 conn, world_id, int(turn_num), exact_turn=False
             )  # 状态：回放 >= 目标轮次的切片快照
+            for t in turns:  # 状态：升序找最早携带 prev_scene_state 的已撤销轮次
+                if self._restore_scene_state(conn, world_id, t):
+                    break
             conn.execute(  # 状态：批量删除已撤销轮次
                 "DELETE FROM recent_turns WHERE world_id = ? AND turn_num >= ?",
                 (world_id, int(turn_num)),
             )
         return turns
+
+    @staticmethod
+    def _restore_scene_state(
+        conn: sqlite3.Connection, world_id: str, turn: dict
+    ) -> bool:
+        """若轮次记录了 prev_scene_state，则精确回写该旧坐标并返回 True。"""
+        ctx = turn.get("context_data") or {}
+        if "prev_scene_state" not in ctx:
+            return False
+        prev_state = ctx.get("prev_scene_state")
+        if not isinstance(prev_state, dict):
+            return False
+        conn.execute(
+            "UPDATE world_state SET scene_state = ? WHERE world_id = ?",
+            (cjson.dumps(prev_state), world_id),
+        )
+        return True
 
     def _apply_diff(self, conn: sqlite3.Connection, world_id: str, diff: dict) -> None:
         # 数值分区：路径形如 "player_01.hp"，拆分实体与字段后增量更新
@@ -1147,16 +1260,17 @@ class Storage:
         """导出某世界全量数据（各表原始行），供全量存档；世界不存在返回 None。
 
         JSON 列保持库内原始文本（player_ids/global_flags/attributes_and_skills/
-        inventory/tags/background/context_data/state_diff），
-        import_world 直插即可。scene_notes 为迁移 9 新增、world_storylets 与
-        storylet_history 为迁移 11 新增，旧存档无这些键时导入按空列表降级；
-        scene_notes 仅导出 6 列，不含已移除的线索门禁列。
+        inventory/tags/background/context_data/state_diff/scene_state），
+        import_world 直插即可。world_storylets 与 storylet_history 为迁移 11 新增，
+        旧存档无这些键时导入按空列表降级；旧场景手记表已由迁移 13 移除不再导出，
+        当前时空坐标随 world.scene_state 与切片 scope 分组一并导出。
         """
         if self.get_world(world_id) is None:
             return None
         with self._db.read() as conn:
             world = conn.execute(
-                "SELECT * FROM world_state WHERE world_id = ?", (world_id,)
+                f"SELECT {', '.join(_WORLD_COLUMNS)} FROM world_state WHERE world_id = ?",
+                (world_id,),
             ).fetchone()
             entities = conn.execute(
                 "SELECT * FROM entities WHERE world_id = ? ORDER BY id", (world_id,)
@@ -1167,11 +1281,6 @@ class Storage:
             ).fetchall()
             history = conn.execute(
                 "SELECT * FROM chat_history_all WHERE world_id = ? ORDER BY id",
-                (world_id,),
-            ).fetchall()
-            scenes = conn.execute(
-                "SELECT world_id, scene_key, scene_name, base_note, arrival_snapshot, "
-                "updated_at_turn FROM scene_notes WHERE world_id = ? ORDER BY scene_key",
                 (world_id,),
             ).fetchall()
             storylets = conn.execute(
@@ -1187,7 +1296,6 @@ class Storage:
             "entities": [dict(r) for r in entities],
             "turns": [dict(r) for r in turns],
             "history": [dict(r) for r in history],
-            "scene_notes": [dict(r) for r in scenes],
             "world_storylets": [dict(r) for r in storylets],
             "storylet_history": [dict(r) for r in storylet_history],
         }
@@ -1197,7 +1305,9 @@ class Storage:
 
         world_id 统一改写为导入目标（支持存档改名恢复）；chat_history_all 的
         AUTOINCREMENT id 不保留（重新分配，id 仅审计用）；单事务原子，失败整体回滚。
-        world_storylets / storylet_history 缺省为空列表，兼容迁移 11 前的老存档。
+        world_storylets / storylet_history 缺省为空列表，兼容迁移 11 前的老存档；
+        旧存档多余的旧场景手记键静默忽略，缺失 scope 或 scene_state 自动补
+        默认值 '全局' 与 '{}'。
         """
         if self.get_world(world_id) is not None:
             raise StorageError(f"目标世界已存在: {world_id}，请先删除")
@@ -1205,17 +1315,25 @@ class Storage:
         entities = list(data.get("entities") or [])
         turns = list(data.get("turns") or [])
         history = list(data.get("history") or [])
-        scenes = list(data.get("scene_notes") or [])  # 状态：旧存档无该键，按空处理
+        # 状态：旧存档多余的旧场景手记键不再读取，静默忽略
         storylets = list(data.get("world_storylets") or [])  # 状态：旧存档无该键，按空处理
         storylet_history = list(data.get("storylet_history") or [])
         storylet_history.sort(key=lambda h: int(h.get("id", 0) or 0))
+        scene_state_raw = world.get("scene_state", "{}")
+        if isinstance(scene_state_raw, dict):
+            scene_state_raw = cjson.dumps(scene_state_raw)
+        elif not isinstance(scene_state_raw, str) or not scene_state_raw.strip():
+            scene_state_raw = "{}"
+        else:
+            parsed_state = cjson.loads_or(scene_state_raw, None)
+            if not isinstance(parsed_state, dict):
+                scene_state_raw = "{}"  # 状态：旧存档脏 scene_state 容错回落空坐标
         with self._db.transaction() as conn:
-            # 世界行：world_id 改写，其余列保留（含迁移列 global_recap/module_name/status/
-            # combat_runtime/active_scene_key/table_profile——显式列清单，漏列会静默回落默认值）
+            # 世界行：world_id 改写，其余列保留（显式列清单，漏列会静默回落默认值）
             wcols = [
                 "world_id", "player_ids", "game_phase", "global_flags", "created_at",
                 "global_recap", "module_name", "status", "combat_runtime",
-                "active_scene_key", "table_profile",
+                "table_profile", "scene_state",
             ]
             wvals = [
                 world_id,
@@ -1227,8 +1345,8 @@ class Storage:
                 world.get("module_name", ""),
                 world.get("status", "ACTIVE"),
                 world.get("combat_runtime", "{}"),
-                world.get("active_scene_key", ""),
                 world.get("table_profile", ""),
+                scene_state_raw,
             ]
             conn.execute(
                 f"INSERT INTO world_state ({', '.join(wcols)}) "
@@ -1278,28 +1396,11 @@ class Storage:
                     (world_id, h.get("role", ""), h.get("content", ""),
                      h.get("created_at") or _now_iso()),
                 )
-            # 场景手记：world_id 改写，仅写入 6 列，旧存档多余线索键按忽略处理
-            scols = [
-                "world_id", "scene_key", "scene_name", "base_note",
-                "arrival_snapshot", "updated_at_turn",
-            ]
-            for s in scenes:
-                conn.execute(
-                    f"INSERT INTO scene_notes ({', '.join(scols)}) "
-                    f"VALUES ({', '.join('?' * len(scols))})",
-                    [
-                        world_id,
-                        s.get("scene_key", ""),
-                        s.get("scene_name", ""),
-                        s.get("base_note", ""),
-                        s.get("arrival_snapshot", ""),
-                        s.get("updated_at_turn", 0),
-                    ],
-                )
-            # 动态切片池：world_id 改写，repeatable 保持整型原文
+            # 旧场景手记表已移除：旧存档多余的旧场景手记键在上方静默忽略
+            # 动态切片池：world_id 改写，repeatable 保持整型原文，缺省 scope 补全局
             stcols = [
                 "world_id", "id", "title", "when_cond", "content", "repeatable",
-                "status", "source", "updated_at_turn",
+                "status", "source", "updated_at_turn", "scope",
             ]
             for st in storylets:
                 conn.execute(
@@ -1315,6 +1416,7 @@ class Storage:
                         st.get("status", "active"),
                         st.get("source", "module"),
                         st.get("updated_at_turn", 0),
+                        _normalize_scope(st.get("scope")),
                     ],
                 )
             # 切片快照日志：id 不保留（重新自增），按原 id 顺序插入以保序
