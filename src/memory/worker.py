@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Dict, List, Optional
@@ -56,6 +57,7 @@ class ConsolidationWorker:
         batch_limit: Optional[int] = None,
         worlds: Optional[List[str]] = None,
         llm: Optional[Any] = None,
+        maintain_min_turns: Optional[int] = None,
     ) -> None:
         """memory 为 Memory 门面（真实或 FakeMemory）；worlds=None 时扫描全部活跃世界。"""
         from ..core.db import get_db
@@ -74,16 +76,23 @@ class ConsolidationWorker:
             if min_turns is not None
             else settings.get("memory.solidify_min_turns", 5)
         )
-        self.min_interval = float(
+        raw_interval = (
             min_interval
             if min_interval is not None
-            else settings.get("memory.solidify_min_interval", 300)
+            else settings.get("memory.solidify_min_interval", 1800)
         )
+        self.min_interval = _coerce_min_interval(raw_interval)
         self.batch_limit = int(
             batch_limit
             if batch_limit is not None
             else settings.get("memory.solidify_batch_limit", 50)
         )
+        raw_maintain = (
+            maintain_min_turns
+            if maintain_min_turns is not None
+            else settings.get("context.storylets.maintain_min_turns", 3)
+        )
+        self.maintain_min_turns = _coerce_maintain_min_turns(raw_maintain)
         self._worlds: Optional[List[str]] = worlds
         self._running = False
         self._task: Optional[asyncio.Task] = None
@@ -95,6 +104,8 @@ class ConsolidationWorker:
         self._last_consolidated_at: Optional[str] = None
         # 最近一次各世界固化结果，供 stats 与日志查看
         self._last_results: Dict[str, Any] = {}
+        # 每个世界距上次周期维护累计的新固化轮数，达 maintain_min_turns 才重扫
+        self._maintain_pending_turns: Dict[str, int] = {}
 
     # ============================================
     # 生命周期
@@ -174,6 +185,7 @@ class ConsolidationWorker:
             "poll_interval": self.poll_interval,
             "min_turns": self.min_turns,
             "min_interval": self.min_interval,
+            "maintain_min_turns": self.maintain_min_turns,
             "batch_limit": self.batch_limit,
             "consolidated_count": self._consolidated_count,
             "last_consolidated_at": self._last_consolidated_at,
@@ -187,6 +199,10 @@ class ConsolidationWorker:
         或「回档后固化又把旧轮次写回」的竞态；本方法保证外部拿到同一注册表锁。
         """
         return self._locks.setdefault(world_id, asyncio.Lock())
+
+    def reset_maintain_counter(self, world_id: str) -> None:
+        """清零该世界累计的待维护新固化轮数，回档或删世界后调用。"""
+        self._maintain_pending_turns.pop(world_id, None)
 
     # ============================================
     # 核心处理
@@ -222,7 +238,7 @@ class ConsolidationWorker:
             try:
                 if not self._should_consolidate(world_id, force=force):
                     return
-                result = await self._consolidate_world(world_id)
+                result = await self._consolidate_world(world_id, force=force)
                 now = time.time()
                 self._last_consolidated[world_id] = now
                 self._last_consolidated_at = _fmt_ts(now)
@@ -238,10 +254,12 @@ class ConsolidationWorker:
                 # 状态：失败不标记进度——consolidate 副作用后置，下个周期整批重试
                 logger.error(f"固化失败 world={world_id}: {e}", exc_info=True)
 
-    async def _consolidate_world(self, world_id: str):
-        """执行单世界记忆固化，成功推进后尝试周期 Storylet 维护。
+    async def _consolidate_world(self, world_id: str, *, force: bool = False):
+        """执行单世界记忆固化，累计新固化轮数达阈值后才触发周期 Storylet 维护。
 
-        维护失败只记 warning，绝不回滚或阻断已完成的记忆固化。
+        累计新固化轮数达到 maintain_min_turns 或 force=True 时调用维护，
+        维护成功返回后清零该世界累计计数；维护失败只记 warning、保留累计计数，
+        绝不回滚或阻断已完成的记忆固化。
         """
         result = await self._memory.consolidate(world_id)
         if result is not None and getattr(result, "ok", False):
@@ -252,17 +270,26 @@ class ConsolidationWorker:
                     turn_num = int(turns[-1])
                 except (TypeError, ValueError):
                     turn_num = None
-            try:
-                # 状态：延迟导入避免 agent <-> memory 加载期循环依赖
-                from ..agent import storylets as storylets_runtime
+            added = len(turns) if turns else 1
+            pending = self._maintain_pending_turns.get(world_id, 0) + added
+            self._maintain_pending_turns[world_id] = pending
+            if force or pending >= self.maintain_min_turns:
+                try:
+                    # 状态：延迟导入避免 agent <-> memory 加载期循环依赖
+                    from ..agent import storylets as storylets_runtime
 
-                await storylets_runtime.maintain_storylets(
-                    self._storage, world_id, turn_num=turn_num, llm=self._llm,
-                )
-            except Exception as e:  # noqa: BLE001  维护失败不回滚、不阻断主固化
-                logger.warning(
-                    "Storylet 周期维护失败 world=%s: %s", world_id, e
-                )
+                    await storylets_runtime.maintain_storylets(
+                        self._storage,
+                        world_id,
+                        turn_num=turn_num,
+                        llm=self._llm,
+                        raise_on_error=True,
+                    )
+                    self._maintain_pending_turns[world_id] = 0
+                except Exception as e:  # noqa: BLE001  维护失败不回滚、不阻断主固化
+                    logger.warning(
+                        "Storylet 周期维护失败 world=%s: %s", world_id, e
+                    )
         return result
 
     def _should_consolidate(
@@ -290,6 +317,26 @@ class ConsolidationWorker:
 # ============================================
 # 辅助
 # ============================================
+
+
+def _coerce_min_interval(raw: Any) -> float:
+    """min_interval 容错：None/非法/NaN/负数回落 1800.0 秒。"""
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 1800.0
+    if not math.isfinite(value) or value < 0:
+        return 1800.0
+    return value
+
+
+def _coerce_maintain_min_turns(raw: Any) -> int:
+    """maintain_min_turns 容错：None/非法回落 3，最小钳制为 1。"""
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 3
+    return max(1, value)
 
 
 def _fmt_ts(ts: float) -> str:
@@ -328,7 +375,9 @@ async def rollback_world(
     """
     if worker is not None:
         async with worker.get_world_lock(world_id):  # 状态：与后台固化互斥
-            return await _rollback_unlocked(storage, memory, world_id, turn_num)
+            result = await _rollback_unlocked(storage, memory, world_id, turn_num)
+            worker.reset_maintain_counter(world_id)  # 状态：成功回档后才清零
+            return result
     return await _rollback_unlocked(storage, memory, world_id, turn_num)
 
 
@@ -352,6 +401,13 @@ async def _rollback_unlocked(storage: Storage, memory, world_id: str, turn_num: 
         )
     deleted = await memory.undo(world_id, turn_num)
     logger.info("RAG 回档 world=%s turn>=%s 删除=%s", world_id, turn_num, deleted)
+    # 状态：同步清理被撤销轮次的 trace 调试历史，失败不阻断回档
+    try:
+        from src.webui.trace_store import get_trace_store
+
+        get_trace_store().delete_since(world_id, turn_num)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("回档时清理 trace 失败 world=%s: %s", world_id, e)
     return deleted
 
 
@@ -376,7 +432,9 @@ async def delete_world(
     """
     if worker is not None:
         async with worker.get_world_lock(world_id):  # 状态：与后台固化互斥
-            return await _delete_world_unlocked(storage, memory, world_id)
+            result = await _delete_world_unlocked(storage, memory, world_id)
+            worker.reset_maintain_counter(world_id)  # 状态：成功删除后才清零
+            return result
     return await _delete_world_unlocked(storage, memory, world_id)
 
 

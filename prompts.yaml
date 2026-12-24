@@ -537,7 +537,8 @@ storylets:
     切片彻底失去价值或世界状态已越过它时使用 retire；严禁新增切片，只能操作本轮主 Agent 实际翻阅的 id。
 
     只输出 JSON 对象 {"patches": [{"op": "consume|retire|update", "id": "..."}]}；
-    update 可附带 title / when / content / repeatable 字段；无变更输出 {"patches": []}；
+    update 仅输出发生变化的字段，未变时不要附带 repeatable；
+    无明确理由不得将可重复卡误改为一次性；无变更输出 {"patches": []}；
     严禁 Markdown 代码块围栏、严禁任何多余解释、严禁 Emoji。'
   settle_user: '本轮主 Agent 实际翻阅的切片：
     {cards}
@@ -560,6 +561,8 @@ storylets:
 
     特例覆写优先：当玩家行为改变了某个已有触碰面的状态（例如偷窥被撞见导致玛丽戒备升级），优先使用 update 就地覆写原有卡片（同步更新 title / when / content），避免新旧两张卡互相打架；
     仅在出现模组原本没有的新触碰面时才使用 add，且必须提供 id / scope / title / when / content / repeatable，单次新增数量不得超过用户消息给出的上限。
+    scope 必须填纯分组名，严禁带【】或 [] 括号。
+    update 仅输出发生变化的字段，无明确理由严禁将可重复卡（repeatable=true）改为一次性（false）。
 
     when 书写铁律：必须按未来所有会撞上这笔账的因果触碰面书写（如「再次见到玛丽、登门或试图潜入玛丽家、或设法调离她时」），严禁按已经发生的起因书写。
 

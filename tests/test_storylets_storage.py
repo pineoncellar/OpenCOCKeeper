@@ -51,7 +51,7 @@ def test_migration_13_tables_and_idempotent(tmp_path):
     db.migrate(MIGRATIONS[:11])
     assert db.user_version() == 11
     s = Storage(db=db)
-    assert db.user_version() == 13
+    assert db.user_version() == 14
     assert db.user_version() == len(MIGRATIONS)
     s.migrate()  # 状态：重复迁移保持幂等
     conn = db.connect()
@@ -69,12 +69,13 @@ def test_migration_13_tables_and_idempotent(tmp_path):
     history_cols = [r[1] for r in conn.execute("PRAGMA table_info(storylet_history)")]
     world_cols = [r[1] for r in conn.execute("PRAGMA table_info(world_state)")]
     conn.close()
-    assert {"world_storylets", "storylet_history"} <= tables
+    assert {"world_storylets", "storylet_history", "world_summary_history"} <= tables
     assert "scene_notes" not in tables
     assert {
         "idx_world_storylets_status",
         "idx_world_storylets_scope",
         "idx_storylet_history_turn",
+        "idx_world_summary_history_turn",
     } <= indexes
     assert "idx_scene_notes_world" not in indexes
     assert storylet_cols == [
@@ -85,10 +86,10 @@ def test_migration_13_tables_and_idempotent(tmp_path):
         "id", "world_id", "turn_num", "storylet_id", "prev_row_json",
     ]
     assert "scene_state" in world_cols
-    # 状态：回拨版本号重跑迁移 13，列已存在、旧表已删仍须幂等不报错
+    # 状态：回拨版本号重跑迁移 13/14，对象已存在仍须幂等不报错
     with db.transaction() as conn:
         conn.execute("PRAGMA user_version = 12")
-    assert db.migrate(MIGRATIONS) == 13
+    assert db.migrate(MIGRATIONS) == 14
 
 
 # ====================================================================
@@ -754,3 +755,211 @@ def test_delete_world_cascades_storylets(storage, world_id):
     assert storage.list_storylets(world_id) == []
     data = storage.export_world(world_id)
     assert data is None
+
+
+def test_migration_14_cleans_existing_dirty_scopes_idempotent(tmp_path):
+    """迁移 13→14 清洗 world_storylets 存量脏 scope，只保留纯分组名且可重跑。"""
+    db = Database(tmp_path / "dirty_scope.db")
+    db.migrate(MIGRATIONS[:13])
+    assert db.user_version() == 13
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO world_state (world_id) VALUES (?)",
+            ("world_dirty_scope",),
+        )
+        conn.executemany(
+            "INSERT INTO world_storylets "
+            "(world_id, id, title, when_cond, content, repeatable, status, "
+            "source, updated_at_turn, scope) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'active', 'module', 0, ?)",
+            [
+                ("world_dirty_scope", "s_cn", "甲", "触发", "正文", 0, "【约翰家】"),
+                ("world_dirty_scope", "s_en", "乙", "触发", "正文", 0, "[ 码头 ]"),
+                ("world_dirty_scope", "s_space", "丙", "触发", "正文", 0, "  事务所  "),
+                ("world_dirty_scope", "s_empty", "丁", "触发", "正文", 0, " 【】 "),
+                ("world_dirty_scope", "s_clean", "戊", "触发", "正文", 0, "警局"),
+            ],
+        )
+
+    Storage(db=db)
+    assert db.user_version() == 14
+    conn = db.connect()
+    try:
+        scopes = {
+            row["id"]: row["scope"]
+            for row in conn.execute(
+                "SELECT id, scope FROM world_storylets WHERE world_id = ?",
+                ("world_dirty_scope",),
+            )
+        }
+    finally:
+        conn.close()
+    assert scopes == {
+        "s_cn": "约翰家",
+        "s_en": "码头",
+        "s_space": "事务所",
+        "s_empty": "全局",
+        "s_clean": "警局",
+    }
+    # 状态：回拨版本号重跑迁移 14，清洗结果保持幂等
+    with db.transaction() as conn:
+        conn.execute("PRAGMA user_version = 13")
+    assert db.migrate(MIGRATIONS) == 14
+
+
+def test_dirty_scope_row_matches_list_and_search_filters(storage, world_id):
+    """直插脏 scope 行后，按纯分组名或带括号名过滤 list/search 均能命中。"""
+    storage.seed_storylets(
+        world_id,
+        [
+            {
+                "id": "s_dirty",
+                "scope": "全局",
+                "title": "约翰家旧影",
+                "when": "玩家靠近约翰家",
+                "content": "窗帘后有人影。",
+            },
+            {
+                "id": "s_other",
+                "scope": "事务所",
+                "title": "事务所档案",
+                "when": "玩家翻阅档案",
+                "content": "档案夹已经发黄。",
+            },
+        ],
+        turn_num=0,
+    )
+    with storage.db.transaction() as conn:
+        conn.execute(
+            "UPDATE world_storylets SET scope = ? WHERE world_id = ? AND id = ?",
+            ("【约翰家】", world_id, "s_dirty"),
+        )
+    for query_scope in ("约翰家", "【约翰家】", "[约翰家]"):
+        assert [
+            r["id"] for r in storage.list_storylets(world_id, scope=query_scope)
+        ] == ["s_dirty"]
+        assert [
+            r["id"] for r in storage.search_storylets(world_id, scope=query_scope)
+        ] == ["s_dirty"]
+    # 状态：仅空括号清洗后为空，不按 scope 过滤
+    assert {
+        r["id"] for r in storage.list_storylets(world_id, scope="【】")
+    } == {"s_dirty", "s_other"}
+    assert {
+        r["id"] for r in storage.search_storylets(world_id, scope="[]")
+    } == {"s_dirty", "s_other"}
+    assert storage.get_storylet(world_id, "s_dirty")["scope"] == "约翰家"
+
+
+def test_patch_update_empty_bracket_scope_preserves_existing(storage, world_id):
+    """update 传 scope 为【】/[] 时保留原分组，合法带括号值仍归一写入。"""
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    storage.apply_storylet_patches(
+        world_id,
+        1,
+        [
+            {"op": "update", "id": "s_visit", "scope": "【】", "title": "改一"},
+            {"op": "update", "id": "s_visit", "scope": "[]", "title": "改二"},
+            {"op": "update", "id": "s_visit", "scope": "  【】  ", "title": "改三"},
+        ],
+    )
+    card = storage.get_storylet(world_id, "s_visit")
+    assert card["scope"] == "事务所"
+    assert card["title"] == "改三"
+
+    storage.apply_storylet_patches(
+        world_id,
+        2,
+        [{"op": "update", "id": "s_visit", "scope": "【玛丽家】"}],
+    )
+    assert storage.get_storylet(world_id, "s_visit")["scope"] == "玛丽家"
+
+
+def test_scope_normalization_strips_brackets_on_write_and_decode(storage, world_id):
+    """scope 写入与旧脏行解码都剥离外层成对【】/[]，剥空回落默认分组。"""
+    storage.seed_storylets(
+        world_id,
+        [
+            {
+                "id": "s_bracket_cn",
+                "scope": "【幕后与全局】",
+                "when": "玩家追问幕后黑手",
+                "content": "有人提起镇上旧案。",
+            },
+            {
+                "id": "s_bracket_en",
+                "scope": "[约翰家]",
+                "when": "玩家造访约翰家",
+                "content": "门廊灯亮着。",
+            },
+            {
+                "id": "s_empty_bracket",
+                "scope": "【【】】",
+                "when": "玩家查看空分组",
+                "content": "没有线索。",
+            },
+        ],
+        turn_num=0,
+    )
+    assert storage.get_storylet(world_id, "s_bracket_cn")["scope"] == "幕后与全局"
+    assert storage.get_storylet(world_id, "s_bracket_en")["scope"] == "约翰家"
+    assert storage.get_storylet(world_id, "s_empty_bracket")["scope"] == "全局"
+    assert [r["id"] for r in storage.list_storylets(world_id, scope="【幕后与全局】")] == [
+        "s_bracket_cn"
+    ]
+
+    # 状态：模拟历史脏行直接落库带括号 scope，读出时同样归一
+    with storage.db.transaction() as conn:
+        conn.execute(
+            "UPDATE world_storylets SET scope = ? WHERE world_id = ? AND id = ?",
+            ("【【约翰家】】", world_id, "s_bracket_en"),
+        )
+    assert storage.get_storylet(world_id, "s_bracket_en")["scope"] == "约翰家"
+    assert storage.export_world(world_id)["world_storylets"]
+    listed = {r["id"]: r for r in storage.list_storylets(world_id)}
+    assert listed["s_bracket_en"]["scope"] == "约翰家"
+
+
+def test_patch_update_repeatable_none_or_blank_preserves_existing(storage, world_id):
+    """update 携带 repeatable=None 或纯空白串时跳过该列，保留既有可重复属性。"""
+    storage.seed_storylets(world_id, _sample_items(), turn_num=0)
+    storage.apply_storylet_patches(
+        world_id,
+        1,
+        [
+            {"op": "update", "id": "s_rumor", "content": "改写一", "repeatable": None},
+            {"op": "update", "id": "s_rumor", "content": "改写二", "repeatable": ""},
+            {"op": "update", "id": "s_rumor", "content": "改写三", "repeatable": "   "},
+            {"op": "update", "id": "s_rumor", "content": "改写四", "repeatable": False},
+        ],
+    )
+    card = storage.get_storylet(world_id, "s_rumor")
+    assert card["content"] == "改写四"
+    assert card["repeatable"] is False
+
+    storage.seed_storylets(
+        world_id,
+        [{"id": "s_keep", "when": "触发", "content": "正文", "repeatable": True}],
+        turn_num=0,
+    )
+    storage.apply_storylet_patches(
+        world_id,
+        2,
+        [{"op": "update", "id": "s_keep", "repeatable": None, "content": "新正文"}],
+    )
+    kept = storage.get_storylet(world_id, "s_keep")
+    assert kept["repeatable"] is True
+    assert kept["content"] == "新正文"
+
+
+def test_scene_state_normalizes_list_fields_to_dunhao(storage, world_id):
+    """scene_state 传入列表时过滤空白项并以顿号拼接，不写成 Python 列表字符串。"""
+    storage.set_scene_state(
+        world_id,
+        {"time": ["黄昏", " "], "location": ["事务所", "书房"], "present": ["费莉西蒂", "乔纳森", ""]},
+    )
+    assert storage.get_scene_state(world_id) == {
+        "time": "黄昏",
+        "location": "事务所、书房",
+        "present": "费莉西蒂、乔纳森",
+    }

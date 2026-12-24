@@ -473,12 +473,21 @@ async def maintain_storylets(
     recent_turns: Optional[List[dict]] = None,
     llm: Optional[Any] = None,
     tier: Optional[str] = None,
+    raise_on_error: bool = False,
 ) -> dict:
     """周期全局维护：结合前情提要、近期对话与隐性后果新增、作废或更新动态切片。
 
-    世界无任何卡片且近程记录为空时跳过（零 LLM）；异常只记 warning 并
-    返回空结果，绝不回滚或阻断主记忆固化。
+    世界无任何卡片且近程记录为空时跳过（零 LLM）；默认异常只记 warning 并
+    返回空结果，绝不回滚或阻断主记忆固化；raise_on_error=True 时在记 warning
+    后向上抛出，供 Worker 保留累计维护计数待下次重试。
     """
+    def _fail(message: str) -> Dict[str, list]:
+        """维护降级出口：先告警；要求显式抛错时改为抛出 RuntimeError。"""
+        logger.warning("%s", message)
+        if raise_on_error:
+            raise RuntimeError(message)
+        return _empty_patch_result()
+
     try:
         # 状态：先等该世界挂起的局部结算彻底落库，避免维护读到过期切片快照
         await wait_pending_settlement(world_id, timeout=None)
@@ -499,10 +508,9 @@ async def maintain_storylets(
             return _empty_patch_result()  # 状态：无卡片且无近期记录，跳过维护
         llm_fn = _resolve_llm(llm)
         if llm_fn is None:
-            logger.warning(
-                "Storylet 周期维护缺少 LLM 入口 world=%s，跳过", world_id
+            return _fail(
+                f"Storylet 周期维护缺少 LLM 入口 world={world_id}，跳过"
             )
-            return _empty_patch_result()
         world = _world_snapshot(storage, world_id)
         recap = str(world.get("global_recap") or "").strip() or "（暂无前情提要）"
         max_add = int(_cfg("max_add_per_maintain", 2))
@@ -541,10 +549,7 @@ async def maintain_storylets(
         )
         text = _extract_text(result)
         if text is None:
-            logger.warning(
-                "Storylet 周期维护 LLM 失败 world=%s，跳过", world_id
-            )
-            return _empty_patch_result()
+            return _fail(f"Storylet 周期维护 LLM 失败 world={world_id}，跳过")
         data = _load_json(text)
         if isinstance(data, dict):
             patches = data.get("patches")
@@ -553,11 +558,9 @@ async def maintain_storylets(
         else:
             patches = None
         if not isinstance(patches, list):
-            logger.warning(
-                "Storylet 周期维护输出无法解析 world=%s: %r",
-                world_id, (text or "")[:120],
+            return _fail(
+                f"Storylet 周期维护输出无法解析 world={world_id}: {(text or '')[:120]!r}"
             )
-            return _empty_patch_result()
         applied = storage.apply_storylet_patches(
             world_id,
             effective_turn,
@@ -583,4 +586,6 @@ async def maintain_storylets(
         logger.warning(
             "Storylet 周期维护异常已跳过 world=%s: %s", world_id, e
         )
+        if raise_on_error:
+            raise
         return _empty_patch_result()

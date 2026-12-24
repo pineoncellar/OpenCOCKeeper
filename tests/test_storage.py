@@ -288,7 +288,7 @@ def test_migration_13_drops_scene_notes_and_adds_scene_state(tmp_path):
     db.migrate(MIGRATIONS[:12])
     assert db.user_version() == 12
     s = Storage(db=db)
-    assert db.user_version() == 13
+    assert db.user_version() == 14
     conn = db.connect()
     tables = {
         r[0] for r in conn.execute(
@@ -301,6 +301,7 @@ def test_migration_13_drops_scene_notes_and_adds_scene_state(tmp_path):
     }
     conn.close()
     assert "scene_notes" not in tables
+    assert "world_summary_history" in tables
     assert "scene_state" in world_cols
     assert "scope" in storylet_cols
 
@@ -308,6 +309,35 @@ def test_migration_13_drops_scene_notes_and_adds_scene_state(tmp_path):
     s.ensure_world(wid, module_name="test_module.docx")
     assert s.get_world(wid)["scene_state"] == {}
     assert s.get_scene_state(wid) == {}
+
+
+def test_migration_14_adds_world_summary_history_and_idempotent(tmp_path):
+    """迁移 14：13 版旧库升级建摘要快照表与索引，重复 migrate 保持幂等。"""
+    db = Database(tmp_path / "v13.db")
+    db.migrate(MIGRATIONS[:13])
+    assert db.user_version() == 13
+    Storage(db=db)
+    assert db.user_version() == 14
+    assert db.migrate(MIGRATIONS) == 14
+    conn = db.connect()
+    tables = {
+        r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    indexes = {
+        r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+        )
+    }
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(world_summary_history)")]
+    conn.close()
+    assert "world_summary_history" in tables
+    assert "idx_world_summary_history_turn" in indexes
+    assert cols == [
+        "id", "world_id", "first_turn_num", "last_turn_num",
+        "prev_global_recap", "prev_table_profile",
+    ]
 
 
 def test_import_legacy_world_data_defaults(storage, world_id):

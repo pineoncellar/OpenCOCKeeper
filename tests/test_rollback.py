@@ -9,6 +9,9 @@
 
 from __future__ import annotations
 
+import json
+import re
+
 import pytest
 
 from src.core.exceptions import TurnNotFoundError
@@ -237,3 +240,193 @@ def test_undo_from_restores_scene_state_range(storage, world_id, fake_llm):
     assert storage.get_scene_state(world_id) == after_t1
     storage.undo_from(world_id, 1)
     assert storage.get_scene_state(world_id) == {}
+
+
+# ============================================
+# 摘要快照回档与 trace 清理
+# ============================================
+
+
+async def test_rollback_world_restores_summary_across_batches(storage, world_id):
+    """连续两批固化后回档后一批：前情提要与侧写精确回到第一批结果。"""
+    _append_turns(storage, world_id, 3)
+    memory = Memory(backend=FakeMemoryBackend(), storage=storage)
+    storage.commit_consolidation(
+        world_id, [1, 2], global_recap="recap_1", table_profile="profile_1"
+    )
+    storage.commit_consolidation(
+        world_id, [3], global_recap="recap_2", table_profile="profile_2"
+    )
+    assert storage.get_world(world_id)["global_recap"] == "recap_2"
+    assert storage.get_world(world_id)["table_profile"] == "profile_2"
+
+    await rollback_world(storage, memory, world_id, 3)
+    assert storage.get_world(world_id)["global_recap"] == "recap_1"
+    assert storage.get_world(world_id)["table_profile"] == "profile_1"
+
+
+async def test_rollback_world_mid_batch_restores_pre_batch_summary(storage, world_id):
+    """同批多轮从批中间回档：摘要回到批前值，RAG 只删 turn >= 回档点的记忆。"""
+    _append_turns(storage, world_id, 3)
+    storage.update_world(world_id, global_recap="recap_0", table_profile="profile_0")
+    backend = FakeMemoryBackend()
+    backend.add_events(
+        [
+            {"text": "事件一", "turn": 1},
+            {"text": "事件二", "turn": 2},
+            {"text": "事件三", "turn": 3},
+        ],
+        world_id=world_id,
+        batch_turn_nums=[1, 2, 3],
+    )
+    memory = Memory(backend=backend, storage=storage)
+    assert storage.commit_consolidation(
+        world_id, [1, 2, 3], global_recap="recap_1", table_profile="profile_1"
+    ) == 3
+
+    deleted = await rollback_world(storage, memory, world_id, 2)
+    assert deleted == 2
+    assert backend.count(world_id) == 1
+    assert storage.get_world(world_id)["global_recap"] == "recap_0"
+    assert storage.get_world(world_id)["table_profile"] == "profile_0"
+
+
+def test_undo_turn_restores_summary(storage, world_id):
+    """单轮 undo_turn 同样恢复被污染批次的摘要与侧写。"""
+    _append_turns(storage, world_id, 2)
+    storage.update_world(world_id, global_recap="recap_0", table_profile="profile_0")
+    storage.commit_consolidation(
+        world_id, [1, 2], global_recap="recap_1", table_profile="profile_1"
+    )
+    storage.undo_turn(world_id, 2)
+    assert storage.get_world(world_id)["global_recap"] == "recap_0"
+    assert storage.get_world(world_id)["table_profile"] == "profile_0"
+
+
+async def test_memory_consolidate_to_rollback_double_batch_full_chain(
+    storage, world_id, fake_llm
+):
+    """真实 Memory.consolidate 双批固化后 rollback_world，摘要与侧写精确回到第一批。"""
+    state = {"recap": 0}
+
+    def standard(messages):
+        content = messages[0]["content"]
+        if "原子事件" in content:
+            turns = re.findall(r"第(\d+)轮", content)
+            return json.dumps(
+                [
+                    {"event": f"事件{t}", "turn": int(t)}
+                    for t in turns
+                ],
+                ensure_ascii=False,
+            )
+        if "前情提要整理器" in content:
+            state["recap"] += 1
+            return f"recap_{state['recap']}"
+        if "牌桌观察员" in content:
+            return f"profile_{state['recap']}"
+        return "fake-ok"
+
+    fake_llm.set_response("standard", standard)
+    storage.update_world(world_id, global_recap="recap_0", table_profile="profile_0")
+    memory = Memory(backend=FakeMemoryBackend(), storage=storage)
+    _append_turns(storage, world_id, 2)
+    first = await memory.consolidate(world_id)
+    assert first.turns_solidified == [1, 2]
+    assert storage.get_world(world_id)["global_recap"] == "recap_1"
+    assert storage.get_world(world_id)["table_profile"] == "profile_1"
+
+    storage.append_turn(
+        world_id,
+        turn_num=3,
+        context_data={"user": "玩家行动 3", "kp": "守秘人回应 3"},
+        state_diff={},
+    )
+    second = await memory.consolidate(world_id)
+    assert second.turns_solidified == [3]
+    assert storage.get_world(world_id)["global_recap"] == "recap_2"
+    assert storage.get_world(world_id)["table_profile"] == "profile_2"
+
+    await rollback_world(storage, memory, world_id, 3)
+    world = storage.get_world(world_id)
+    assert world["global_recap"] == "recap_1"
+    assert world["table_profile"] == "profile_1"
+    assert len(storage.export_world(world_id)["world_summary_history"]) == 1
+
+
+def test_undo_turn_zero_preserves_summary(storage, world_id):
+    """undo_turn(0) 无覆盖该轮的快照，不改摘要与侧写、不删快照。"""
+    for turn in (0, 1, 2):
+        storage.append_turn(world_id, turn_num=turn, state_diff={})
+    storage.update_world(world_id, global_recap="recap_0", table_profile="profile_0")
+    storage.commit_consolidation(
+        world_id, [1, 2], global_recap="recap_1", table_profile="profile_1"
+    )
+    storage.undo_turn(world_id, 0)
+    world = storage.get_world(world_id)
+    assert world["global_recap"] == "recap_1"
+    assert world["table_profile"] == "profile_1"
+    assert len(storage.export_world(world_id)["world_summary_history"]) == 1
+
+
+def test_undo_turn_uncovered_turn_preserves_summary(storage, world_id):
+    """仅 [2, 4] 固化时 undo_turn(1) 不被该批覆盖，不改摘要。"""
+    _append_turns(storage, world_id, 4)
+    storage.update_world(world_id, global_recap="recap_0", table_profile="profile_0")
+    storage.commit_consolidation(
+        world_id, [2, 4], global_recap="recap_24", table_profile="profile_24"
+    )
+    storage.undo_turn(world_id, 1)
+    world = storage.get_world(world_id)
+    assert world["global_recap"] == "recap_24"
+    assert world["table_profile"] == "profile_24"
+    assert len(storage.export_world(world_id)["world_summary_history"]) == 1
+
+
+def test_undo_turn_keeps_later_batch_then_undo_from_restores(
+    storage, world_id
+):
+    """[1,2] 与 [3,4] 两批并存时单轮 undo_turn(2) 不破坏后续快照，undo_from(3) 仍回 r1。"""
+    _append_turns(storage, world_id, 4)
+    storage.update_world(world_id, global_recap="recap_0", table_profile="profile_0")
+    storage.commit_consolidation(
+        world_id, [1, 2], global_recap="recap_1", table_profile="profile_1"
+    )
+    storage.commit_consolidation(
+        world_id, [3, 4], global_recap="recap_2", table_profile="profile_2"
+    )
+
+    storage.undo_turn(world_id, 2)
+    world = storage.get_world(world_id)
+    assert world["global_recap"] == "recap_2"
+    assert world["table_profile"] == "profile_2"
+    assert len(storage.export_world(world_id)["world_summary_history"]) == 2
+    assert storage.get_turn(world_id, 2) is None
+
+    storage.undo_from(world_id, 3)
+    world = storage.get_world(world_id)
+    assert world["global_recap"] == "recap_1"
+    assert world["table_profile"] == "profile_1"
+    summary_rows = storage.export_world(world_id)["world_summary_history"]
+    assert len(summary_rows) == 1
+    assert summary_rows[0]["first_turn_num"] == 1
+    assert summary_rows[0]["last_turn_num"] == 2
+
+
+async def test_rollback_world_deletes_traces_since(storage, world_id):
+    """回档同步删除 turn >= start_turn 的 trace 文件，保留更早轮次。"""
+    from src.webui.trace_engine import make_llm_request_event
+    from src.webui.trace_store import get_trace_store
+
+    _append_turns(storage, world_id, 3)
+    memory = Memory(backend=FakeMemoryBackend(), storage=storage)
+    store = get_trace_store()
+    for turn in (1, 2, 3):
+        store.append(
+            make_llm_request_event("smart", [], None, world_id=world_id, turn_num=turn)
+        )
+
+    await rollback_world(storage, memory, world_id, 2)
+    assert store.load_turn(world_id, 1)
+    assert store.load_turn(world_id, 2) == []
+    assert store.load_turn(world_id, 3) == []

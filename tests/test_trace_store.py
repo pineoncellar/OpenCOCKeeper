@@ -184,6 +184,38 @@ def test_delete_world_missing_returns_zero(store):
     assert store.delete_world("no_such") == 0
 
 
+def test_delete_since_removes_suffix_and_keeps_earlier(store):
+    """delete_since 精准删 turn >= N 的轮次文件，保留更早轮次且不影响他世界。"""
+    for turn in (0, 1, 2, 3):
+        store.append(
+            make_llm_request_event("smart", [], None, world_id="w1", turn_num=turn)
+        )
+    store.append(make_llm_request_event("smart", [], None, world_id="w2", turn_num=2))
+
+    removed = store.delete_since("w1", 2)
+    assert removed == 2
+    assert [m.turn_num for m in store.list_turns("w1")] == [1, 0]
+    assert store.count_turns("w2") == 1
+
+
+def test_delete_since_empty_or_missing_returns_zero(store):
+    """目录不存在或目录为空时 delete_since 返回 0。"""
+    assert store.delete_since("missing", 0) == 0
+    (store._root / "empty_world").mkdir(parents=True)
+    assert store.delete_since("empty_world", 0) == 0
+
+
+def test_delete_since_path_error_returns_zero(store, monkeypatch):
+    """路径存在性检查抛异常时同样只告警并返回 0，不阻断回档。"""
+    from pathlib import Path
+
+    def boom(self, *args, **kwargs):
+        raise OSError("path boom")
+
+    monkeypatch.setattr(Path, "exists", boom)
+    assert store.delete_since("w1", 0) == 0
+
+
 # ====================================================================
 # agent 字段与档案官中间态事件（迁移 9 观测面）
 # ====================================================================

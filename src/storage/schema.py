@@ -9,7 +9,9 @@
              迁移 11 新增 world_storylets 动态切片池与 storylet_history 快照日志；
              迁移 12 重建 scene_notes 为 6 列，彻底移除 clues 与 revealed_clues；
              迁移 13 移除 scene_notes 旧表，为 world_storylets 补 scope 分组列、
-             为 world_state 补 scene_state 当前时空坐标列
+             为 world_state 补 scene_state 当前时空坐标列；
+             迁移 14 新增 world_summary_history 摘要快照表，供回档精确恢复
+             global_recap 与 table_profile，并幂等清洗 world_storylets 存量脏 scope
 """
 
 from __future__ import annotations
@@ -201,6 +203,59 @@ def _migrate_minimal_harness(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE IF EXISTS scene_notes")  # 状态：旧场景手记表彻底退场
 
 
+# 迁移 14：摘要快照表（回档精确恢复前情提要与玩家风格侧写）
+# ============================================
+
+
+def _clean_migrated_scope(raw: object) -> str:
+    """迁移清洗分组名：剥离首尾空白与成对外层括号，剥空回落全局。"""
+    text = str(raw or "").strip()
+    while len(text) >= 2 and (
+        (text.startswith("【") and text.endswith("】"))
+        or (text.startswith("[") and text.endswith("]"))
+    ):
+        text = text[1:-1].strip()
+    return text or "全局"
+
+
+def _migrate_world_summary_history(conn: sqlite3.Connection) -> None:
+    """建 world_summary_history 快照表与索引，并幂等清洗存量脏 scope。
+
+    两对象均用 CREATE IF NOT EXISTS，重复执行迁移保持幂等；行与 world_state
+    经外键级联清理，世界删除时不残留孤儿快照；world_storylets 存量行仅在清洗
+    结果变化时逐行 UPDATE，避免无意义写放大。
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS world_summary_history (
+            id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+            world_id           TEXT NOT NULL,
+            first_turn_num     INTEGER NOT NULL,
+            last_turn_num      INTEGER NOT NULL,
+            prev_global_recap  TEXT NOT NULL DEFAULT '',
+            prev_table_profile TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (world_id) REFERENCES world_state(world_id) ON DELETE CASCADE
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_world_summary_history_turn "
+        "ON world_summary_history(world_id, last_turn_num, id)"
+    )
+    rows = conn.execute(
+        "SELECT world_id, id, scope FROM world_storylets"
+    ).fetchall()
+    for row in rows:
+        raw_scope = row[2]
+        cleaned = _clean_migrated_scope(raw_scope)
+        if cleaned == raw_scope:
+            continue  # 状态：已是干净分组，跳过写入
+        conn.execute(
+            "UPDATE world_storylets SET scope = ? WHERE world_id = ? AND id = ?",
+            (cleaned, row[0], row[1]),
+        )
+
+
 # 迁移脚本：每个元素是一组单条 SQL 语句或一个 callable(conn)，列表索引即 schema 版本号
 # 新迁移只能 append 到本列表**末尾**——序号有断档（迁移 7 被已回退的设计占用），
 # 插空档会让既有库（版本号已推进）永远不执行该迁移
@@ -322,4 +377,7 @@ MIGRATIONS: list[Migration] = [
     # 迁移 13：移除 scene_notes，world_storylets.scope 分组列与 world_state.scene_state 列
     # （callable，内部 PRAGMA 预检与 DROP TABLE IF EXISTS，见文件上方 _migrate_minimal_harness）
     _migrate_minimal_harness,
+    # 迁移 14：world_summary_history 摘要快照表，供回档恢复 global_recap 与 table_profile
+    # （callable，内部 CREATE IF NOT EXISTS，见文件上方 _migrate_world_summary_history）
+    _migrate_world_summary_history,
 ]

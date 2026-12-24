@@ -108,11 +108,26 @@ def extract_narrative_directive(
     return fallback
 
 
+def _flatten_scene_field(raw: Any) -> str:
+    """场景字段提取：字符串去空白，列表/元组过滤空白项后用顿号拼接。"""
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, (list, tuple)):
+        parts = [
+            str(item).strip()
+            for item in raw
+            if item is not None and str(item).strip()
+        ]
+        return "、".join(parts)
+    return ""
+
+
 def extract_scene_state(arguments: Optional[dict]) -> Optional[Dict[str, str]]:
     """从收尾调用参数提取时空坐标；缺失、非对象或全空时返回 None。
 
     仅保留 time / location / present 三个短字符串字段并去首尾空白，
-    未知键与空串丢弃，确保只有明确时空变化才触发落库与回档记录。
+    列表值过滤空白元素后以顿号拼接；未知键、空串与空列表丢弃，
+    确保只有明确时空变化才触发落库与回档记录。
     """
     if not arguments:
         return None
@@ -121,9 +136,9 @@ def extract_scene_state(arguments: Optional[dict]) -> Optional[Dict[str, str]]:
         return None
     state: Dict[str, str] = {}
     for key in ("time", "location", "present"):
-        raw = value.get(key)
-        if isinstance(raw, str) and raw.strip():
-            state[key] = raw.strip()
+        text = _flatten_scene_field(value.get(key))
+        if text:
+            state[key] = text
     return state or None
 
 

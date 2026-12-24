@@ -212,6 +212,18 @@ def test_extract_scene_state_and_hidden_notes_normalize():
     assert extract_scene_state({
         "scene_state": {"time": " 夜 ", "location": "", "present": 3, "extra": "x"}
     }) == {"time": "夜"}
+    assert extract_scene_state({
+        "scene_state": {
+            "time": ["黄昏", " "],
+            "location": ["事务所", "书房"],
+            "present": ["费莉西蒂", " 乔纳森 ", ""],
+        }
+    }) == {
+        "time": "黄昏",
+        "location": "事务所、书房",
+        "present": "费莉西蒂、乔纳森",
+    }
+    assert extract_scene_state({"scene_state": {"present": [" ", ""]}}) is None
     assert extract_hidden_notes(None) == ""
     assert extract_hidden_notes({"hidden_notes": " 玛丽暗中记仇 "}) == "玛丽暗中记仇"
     assert extract_hidden_notes({"hidden_notes": 123}) == ""

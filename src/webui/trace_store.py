@@ -190,6 +190,37 @@ class TraceStore:
 
     # ---- 删除 ----
 
+    def delete_since(self, world_id: str, turn_num: int) -> int:
+        """删除某世界轮号 >= turn_num 的 trace 文件，返回删除的轮次文件数。
+
+        供回档清理被撤销轮次的调试历史；目录不存在返回 0，异常仅记 warning
+        并返回 0（trace 属辅助，绝不阻断主回档流程）。
+        """
+        try:
+            d = self._root / _safe_world_id(world_id)
+            if not d.exists():
+                return 0
+            removed = 0
+            for p in d.iterdir():
+                m = _TURN_RE.match(p.name)
+                if not m or not p.is_file():
+                    continue
+                if int(m.group(1)) >= int(turn_num):
+                    p.unlink()
+                    removed += 1
+            if removed:
+                logger.info(
+                    "TraceStore 回档清理 world=%s turn>=%s 轮次文件=%d",
+                    world_id, turn_num, removed,
+                )
+            return removed
+        except Exception as e:  # noqa: BLE001  清理失败不阻断回档
+            logger.warning(
+                "TraceStore 回档清理失败 world=%s turn>=%s: %s",
+                world_id, turn_num, e,
+            )
+            return 0
+
     def delete_world(self, world_id: str) -> int:
         """删除某世界的全部 trace（整目录），返回删除的轮次文件数。
 

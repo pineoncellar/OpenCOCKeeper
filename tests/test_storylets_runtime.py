@@ -706,6 +706,7 @@ async def test_worker_passes_custom_llm_to_maintain(storage, world_id, fake_llm)
     memory = FakeMemory(storage=storage)
     worker = ConsolidationWorker(
         memory, storage=storage, min_turns=1, llm=custom.call,
+        maintain_min_turns=1,
     )
     await worker._process_pending()
     assert storage.get_storylet(world_id, "s_worker_custom") is not None
@@ -722,7 +723,9 @@ async def test_worker_maintains_storylets_after_consolidate(
     _seed(storage, world_id)
     _seed_turn(storage, world_id, turn_num=1)
     memory = FakeMemory(storage=storage)
-    worker = ConsolidationWorker(memory, storage=storage, min_turns=1)
+    worker = ConsolidationWorker(
+        memory, storage=storage, min_turns=1, maintain_min_turns=1,
+    )
 
     def standard(messages):
         system = messages[0]["content"]

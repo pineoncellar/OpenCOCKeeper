@@ -116,6 +116,8 @@ def test_storylets_config_and_prompts_present():
     assert storylets["max_active"] == 50
     assert storylets["max_content_chars"] == 500
     assert storylets["settle_wait_timeout"] == 1.5
+    assert storylets["maintain_min_turns"] == 3
+    assert template["memory"]["solidify_min_interval"] == 1800
 
     system = get_prompt("module_importer.storylets_system")
     user = get_prompt("module_importer.storylets_user")

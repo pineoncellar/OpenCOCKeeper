@@ -19,7 +19,7 @@ from src.agent import Director, Narrator, run_narrated_turn
 from src.core.exceptions import MemoryOperationError
 from src.memory import ConsolidationWorker, FakeMemory
 from src.memory.interface import ConsolidateResult
-from src.memory.worker import delete_world
+from src.memory.worker import delete_world, rollback_world
 
 _HANDOFF = "### 规则裁决\n- 侦查成功（18/60），SAN -1，挂载 Tag [手臂流血]。"
 
@@ -257,13 +257,201 @@ async def test_worker_maintain_receives_hidden_notes_and_scope(
         )
 
     fake_llm.set_response("standard", standard)
-    worker = _make_worker(storage, min_turns=1)
+    worker = _make_worker(storage, min_turns=1, maintain_min_turns=1)
     await worker._process_pending()
     assert "玛丽在窗后撞见偷窥并暗中记仇" in captured["prompt"]
     assert "【玛丽家】" in captured["prompt"]
     card = storage.get_storylet(world_id, "s_mary_grudge")
     assert card is not None
     assert card["scope"] == "玛丽家" and card["source"] == "dynamic"
+
+
+async def test_worker_maintain_throttle_accumulates_and_resets(
+    storage, world_id, fake_llm, monkeypatch
+):
+    """maintain_min_turns=3：首批 1 轮不维护，次批累计满 3 轮才维护并清零。"""
+    import src.agent.storylets as storylets_module
+
+    calls = []
+
+    async def fake_maintain(_storage, wid, *, turn_num=None, llm=None, **kwargs):
+        calls.append((wid, turn_num))
+        return {"applied": [], "skipped": []}
+
+    monkeypatch.setattr(storylets_module, "maintain_storylets", fake_maintain)
+    worker = _make_worker(storage, min_turns=1, maintain_min_turns=3)
+    assert worker.stats["maintain_min_turns"] == 3
+
+    _append_turns(storage, world_id, 1)
+    await worker._maybe_consolidate(world_id)
+    assert calls == []
+    assert worker._maintain_pending_turns[world_id] == 1
+
+    storage.append_turn(
+        world_id, turn_num=2, context_data={"user": "行动二"}, state_diff={}
+    )
+    storage.append_turn(
+        world_id, turn_num=3, context_data={"user": "行动三"}, state_diff={}
+    )
+    await worker._maybe_consolidate(world_id)
+    assert calls == [(world_id, 3)]
+    assert worker._maintain_pending_turns[world_id] == 0
+
+
+async def test_worker_maintain_force_triggers_and_resets_counter(
+    storage, world_id, fake_llm, monkeypatch
+):
+    """force=True 无视累计阈值立即维护，成功后清零计数。"""
+    import src.agent.storylets as storylets_module
+
+    calls = []
+
+    async def fake_maintain(_storage, wid, *, turn_num=None, llm=None, **kwargs):
+        calls.append((wid, turn_num))
+        return {"applied": [], "skipped": []}
+
+    monkeypatch.setattr(storylets_module, "maintain_storylets", fake_maintain)
+    worker = _make_worker(storage, min_turns=5, maintain_min_turns=3)
+    _append_turns(storage, world_id, 1)
+    await worker._maybe_consolidate(world_id, force=True)
+    assert calls == [(world_id, 1)]
+    assert worker._maintain_pending_turns[world_id] == 0
+
+
+async def test_worker_maintain_internal_failures_keep_pending_until_success(
+    storage, world_id, fake_llm
+):
+    """真实 maintain_storylets 遇 LLM 报错/非法 JSON 保留累计计数，下次成功清零。"""
+    storage.seed_storylets(
+        world_id,
+        [
+            {
+                "id": "s_base",
+                "scope": "全局",
+                "title": "基础切片",
+                "when": "玩家行动",
+                "content": "用于触发周期维护。",
+            }
+        ],
+        turn_num=0,
+    )
+    worker = _make_worker(
+        storage,
+        min_turns=1,
+        maintain_min_turns=1,
+        llm=fake_llm.call,
+    )
+    _append_turns(storage, world_id, 1)
+    fake_llm.set_response("standard", RuntimeError("maintain down"))
+    await worker._process_pending()
+    assert _unsolidified_count(storage, world_id) == 0
+    assert worker._maintain_pending_turns[world_id] == 1
+
+    storage.append_turn(
+        world_id, turn_num=2, context_data={"user": "行动二"}, state_diff={}
+    )
+    fake_llm.set_response("standard", "not-a-json")
+    await worker._process_pending()
+    assert worker._maintain_pending_turns[world_id] == 2
+
+    storage.append_turn(
+        world_id, turn_num=3, context_data={"user": "行动三"}, state_diff={}
+    )
+    fake_llm.set_response(
+        "standard", json.dumps({"patches": []}, ensure_ascii=False)
+    )
+    await worker._process_pending()
+    assert worker._maintain_pending_turns[world_id] == 0
+
+
+async def test_worker_config_fallbacks_for_interval_and_maintain_turns(
+    storage, monkeypatch
+):
+    """min_interval 与 maintain_min_turns 对 None/非法/负数/零值做容错回落。"""
+    import src.memory.worker as worker_module
+
+    bad = _make_worker(storage, min_interval="bad", maintain_min_turns="bad")
+    assert bad.min_interval == 1800.0
+    assert bad.maintain_min_turns == 3
+
+    negative = _make_worker(storage, min_interval=-5, maintain_min_turns=-2)
+    assert negative.min_interval == 1800.0
+    assert negative.maintain_min_turns == 1
+
+    zero = _make_worker(storage, maintain_min_turns=0)
+    assert zero.maintain_min_turns == 1
+
+    class _NoneSettings:
+        def get(self, key, default=None):
+            if key in (
+                "memory.solidify_min_interval",
+                "context.storylets.maintain_min_turns",
+            ):
+                return None
+            return default
+
+    monkeypatch.setattr(worker_module, "get_settings", lambda: _NoneSettings())
+    fallback = ConsolidationWorker(FakeMemory(storage=storage), storage=storage)
+    assert fallback.min_interval == 1800.0
+    assert fallback.maintain_min_turns == 3
+
+
+async def test_rollback_world_failure_keeps_maintain_counter(
+    storage, world_id, fake_llm, monkeypatch
+):
+    """rollback_world 失败时不清零累计维护计数。"""
+    worker = _make_worker(storage, min_turns=1, maintain_min_turns=3)
+    worker._maintain_pending_turns[world_id] = 2
+    _append_turns(storage, world_id, 1)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("rollback boom")
+
+    monkeypatch.setattr(storage, "undo_from", boom)
+    with pytest.raises(RuntimeError):
+        await rollback_world(
+            storage, FakeMemory(storage=storage), world_id, 1, worker=worker
+        )
+    assert worker._maintain_pending_turns.get(world_id) == 2
+
+
+async def test_delete_world_failure_keeps_maintain_counter(
+    storage, world_id, fake_llm, monkeypatch
+):
+    """delete_world 失败时不清零累计维护计数。"""
+    worker = _make_worker(storage, min_turns=1, maintain_min_turns=3)
+    worker._maintain_pending_turns[world_id] = 2
+
+    def boom(wid):
+        raise RuntimeError("delete boom")
+
+    monkeypatch.setattr(storage, "delete_world", boom)
+    with pytest.raises(RuntimeError):
+        await delete_world(
+            storage, FakeMemory(storage=storage), world_id, worker=worker
+        )
+    assert worker._maintain_pending_turns.get(world_id) == 2
+
+
+async def test_rollback_world_with_worker_resets_maintain_counter(
+    storage, world_id, fake_llm, monkeypatch
+):
+    """rollback_world(..., worker=worker) 在锁内清零该世界的累计维护计数。"""
+    import src.agent.storylets as storylets_module
+
+    async def fake_maintain(_storage, wid, *, turn_num=None, llm=None, **kwargs):
+        return {"applied": [], "skipped": []}
+
+    monkeypatch.setattr(storylets_module, "maintain_storylets", fake_maintain)
+    worker = _make_worker(storage, min_turns=1, maintain_min_turns=3)
+    _append_turns(storage, world_id, 1)
+    await worker._maybe_consolidate(world_id)
+    assert worker._maintain_pending_turns[world_id] == 1
+
+    await rollback_world(
+        storage, FakeMemory(storage=storage), world_id, 1, worker=worker
+    )
+    assert worker._maintain_pending_turns.get(world_id, 0) == 0
 
 
 # ============================================

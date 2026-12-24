@@ -304,3 +304,47 @@ async def test_save_restore_world_keeps_scene_state(storage, world_id, backup_ro
         "present": "费莉西蒂",
     }
     assert storage.get_storylet(restored, "s_visit")["scope"] == "玛丽家"
+
+
+# ====================================================================
+# 摘要快照随存档往返与老存档兼容（迁移 14）
+# ====================================================================
+
+
+def test_export_import_roundtrip_keeps_summary_history(storage, world_id):
+    """导出改名导入保留摘要快照：导入后仍可精确回档前情提要与风格侧写。"""
+    for turn in (1, 2, 3):
+        storage.append_turn(
+            world_id, turn_num=turn, context_data={"user": "行动"}, state_diff={}
+        )
+    storage.update_world(world_id, global_recap="recap_0", table_profile="profile_0")
+    storage.commit_consolidation(
+        world_id, [1, 2], global_recap="recap_1", table_profile="profile_1"
+    )
+    storage.commit_consolidation(
+        world_id, [3], global_recap="recap_2", table_profile="profile_2"
+    )
+    data = storage.export_world(world_id)
+    assert len(data["world_summary_history"]) == 2
+
+    target = "world_summary_restored"
+    storage.import_world(data, target)
+    storage.undo_turn(target, 3)
+
+    assert storage.get_world(target)["global_recap"] == "recap_1"
+    assert storage.get_world(target)["table_profile"] == "profile_1"
+
+
+def test_import_legacy_snapshot_without_summary_history(storage, world_id):
+    """老存档缺少 world_summary_history 键时静默兼容导入。"""
+    storage.append_turn(
+        world_id, turn_num=1, context_data={"user": "行动"}, state_diff={}
+    )
+    data = storage.export_world(world_id)
+    data.pop("world_summary_history", None)
+
+    target = "world_legacy_summary"
+    storage.import_world(data, target)
+
+    assert storage.get_world(target) is not None
+    assert storage.export_world(target)["world_summary_history"] == []

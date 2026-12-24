@@ -170,7 +170,7 @@ class Memory:
         new_recap = await self._compose_recap(world_id, events)  # 宏观：生成前情提要
         new_profile = await self._compose_table_profile(world_id, turns)  # 风格：平滑刷新侧写
 
-        # 状态：副作用写入——先写 RAG 原子事件，再写回 global_recap 与侧写，最后标记固化进度
+        # 状态：副作用写入——先写 RAG 原子事件，再单事务落库摘要快照与固化进度
         batch_location = _first_location(turns)
         self._backend.add_events(
             events,
@@ -178,12 +178,12 @@ class Memory:
             batch_turn_nums=turn_nums,
             location=batch_location,
         )
-        self._storage.update_world(
+        self._storage.commit_consolidation(
             world_id,
+            turn_nums,
             global_recap=new_recap,
-            **({"table_profile": new_profile} if new_profile is not None else {}),
+            table_profile=new_profile,
         )
-        self._storage.mark_turns_solidified(world_id, turn_nums)
 
         result.events_written = len(events)
         result.recap_updated = True

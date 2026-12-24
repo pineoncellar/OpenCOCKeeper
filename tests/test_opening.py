@@ -128,6 +128,26 @@ async def test_opening_setup_extracts_contract(storage, world_id, fake_llm):
     assert setup.converged is True
 
 
+async def test_opening_setup_normalizes_present_list(
+    storage, world_id, fake_llm
+):
+    """present_opening 传入 present 字符串列表时归一化为顿号拼接字符串。"""
+    _seed_pc(storage, world_id)
+    fake_llm.set_response(
+        "smart",
+        _opening_step(
+            scene_state={
+                "time": "雨后下午",
+                "location": "事务所",
+                "present": ["费莉西蒂", "乔纳森", " "],
+            }
+        ),
+    )
+    setup = await run_opening_setup(storage, world_id, llm=fake_llm.call)
+    assert setup.scene_state["present"] == "费莉西蒂、乔纳森"
+    assert setup.scene_state["time"] == "雨后下午"
+
+
 async def test_opening_setup_filters_truncated_memories(storage, world_id, fake_llm):
     """seeded_memories 含截断半句（无结尾标点）时：过滤残缺，只保留完整句子入 RAG。"""
     _seed_pc(storage, world_id)
