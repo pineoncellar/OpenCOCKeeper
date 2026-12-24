@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 
 import pytest
+import yaml
 
 from src.agent.module_importer import (
     _normalize_storylets,
@@ -18,7 +19,7 @@ from src.agent.module_importer import (
     import_module,
 )
 from src.agent.opening import run_opening_narration
-from src.core.config import get_settings
+from src.core.config import PROJECT_ROOT
 from src.core.exceptions import OpeningError
 from src.core.prompts import get_prompt
 from src.memory.fake import FakeMemory
@@ -32,6 +33,7 @@ SAMPLE_BLUEPRINT = (
 SAMPLE_STORYLETS = [
     {
         "id": "s_tower_rumor",
+        "scope": "镇上与警局",
         "title": "钟楼传闻",
         "when": "玩家向酒馆常客打听钟楼异响",
         "content": "常客压低声音说守夜人每夜都独自登上钟楼。",
@@ -69,7 +71,11 @@ def _opening_step(messages):
                         "opening_summary": "受托调查旧书失窃。",
                         "narrative_directive": "委托人递上一张潮湿的名片。",
                         "seeded_memories": ["失踪者一年前失去踪迹。"],
-                        "scene_name": "调查员事务所",
+                        "scene_state": {
+                            "time": "雨后下午",
+                            "location": "调查员事务所",
+                            "present": "费莉西蒂",
+                        },
                     },
                 }
             ],
@@ -93,22 +99,30 @@ def _seed_pc(storage, world_id):
 
 
 def test_storylets_config_and_prompts_present():
-    settings = get_settings()
-    assert settings.get("context.storylets.router_tier") == "fast"
-    assert settings.get("context.storylets.router_temperature") == 0.1
-    assert settings.get("context.storylets.settle_tier") == "fast"
-    assert settings.get("context.storylets.settle_temperature") == 0.2
-    assert settings.get("context.storylets.maintain_tier") == "standard"
-    assert settings.get("context.storylets.maintain_temperature") == 0.3
-    assert settings.get("context.storylets.max_active") == 50
-    assert settings.get("context.storylets.max_add_per_maintain") == 3
-    assert settings.get("context.storylets.max_content_chars") == 500
-    assert settings.get("context.storylets.settle_wait_timeout") == 1.5
+    template = yaml.safe_load(
+        (PROJECT_ROOT / "template" / "config.yaml.template").read_text(
+            encoding="utf-8"
+        )
+    )
+    storylets = template["context"]["storylets"]
+    assert "router_tier" not in storylets
+    assert "router_temperature" not in storylets
+    assert storylets["catalog_inline_threshold"] == 35
+    assert storylets["max_add_per_maintain"] == 2
+    assert storylets["settle_tier"] == "fast"
+    assert storylets["settle_temperature"] == 0.2
+    assert storylets["maintain_tier"] == "standard"
+    assert storylets["maintain_temperature"] == 0.3
+    assert storylets["max_active"] == 50
+    assert storylets["max_content_chars"] == 500
+    assert storylets["settle_wait_timeout"] == 1.5
 
     system = get_prompt("module_importer.storylets_system")
     user = get_prompt("module_importer.storylets_user")
     assert "100~300" in system and "15~35" in system
     assert "JSON" in system and "repeatable" in system
+    assert "scope" in system and "全局故事大纲" in system
+    assert "地点情境卡" in system
     assert "{module_name}" in user and "{blueprint}" in user and "{content}" in user
 
 
@@ -132,9 +146,26 @@ def test_normalize_storylets_filters_dedupes_and_coerces():
     rows = _normalize_storylets(raw)
     assert [r["id"] for r in rows] == ["s_tower_rumor", "s_str_bool"]
     assert rows[0]["repeatable"] is True
+    assert rows[0]["scope"] == "镇上与警局"
     assert rows[1]["repeatable"] is False
+    assert rows[1]["scope"] == "全局"
     assert _normalize_storylets("不是 JSON") == []
     assert _normalize_storylets(None) == []
+
+
+def test_normalize_storylets_scope_cleaning_and_old_blueprint_default():
+    """scope 清洗：首尾空白剥离、空白回落全局、旧蓝图缺键自动补全局。"""
+    rows = _normalize_storylets(
+        [
+            {"id": "s_a", "scope": "  玛丽家  ", "when": "登门", "content": "正文"},
+            {"id": "s_b", "scope": "   ", "when": "路过", "content": "正文"},
+            {"id": "s_c", "when": "听说", "content": "正文"},
+        ]
+    )
+    by_id = {row["id"]: row for row in rows}
+    assert by_id["s_a"]["scope"] == "玛丽家"
+    assert by_id["s_b"]["scope"] == "全局"
+    assert by_id["s_c"]["scope"] == "全局"
 
 
 # ====================================================================
@@ -151,6 +182,8 @@ async def test_import_module_extracts_and_persists_storylets(
     assert result.macro_blueprint == SAMPLE_BLUEPRINT
     assert [s["id"] for s in result.storylets] == ["s_tower_rumor", "s_ledger"]
     assert result.storylets[0]["when"].startswith("玩家向酒馆常客")
+    assert result.storylets[0]["scope"] == "镇上与警局"
+    assert result.storylets[1]["scope"] == "全局"
     archive = _tmp_modules / ".blueprints" / f"{TEST_MODULE}.json"
     payload = json.loads(archive.read_text(encoding="utf-8"))
     assert payload["storylets"] == result.storylets
@@ -247,6 +280,29 @@ def test_get_module_storylets_old_and_broken_blueprints(_tmp_modules):
 
     old_archive.write_text("{broken json", encoding="utf-8")
     assert get_module_storylets(TEST_MODULE) == []
+
+    old_archive.write_text(
+        json.dumps(
+            {
+                "module_name": TEST_MODULE,
+                "macro_blueprint": SAMPLE_BLUEPRINT,
+                "storylets": [
+                    {
+                        "id": "s_old",
+                        "title": "旧蓝图切片",
+                        "when": "玩家翻看旧档案",
+                        "content": "旧蓝图没有 scope 字段。",
+                        "repeatable": False,
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    legacy = get_module_storylets(TEST_MODULE)
+    assert len(legacy) == 1
+    assert legacy[0]["scope"] == "全局"
 
 
 # ====================================================================

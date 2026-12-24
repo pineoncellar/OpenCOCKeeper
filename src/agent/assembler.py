@@ -5,8 +5,8 @@
              元认知指令、全局故事大纲、演进记忆与每轮热态尾部
 @Note     :   红线：零逻辑推演、零 RAG 预检索、零 LLM/网络、纯 SQLite 确定性数据；
              场景/NPC/线索一律由主 Agent 经 Function Calling 自主检索，装配器绝不预判；
-             context_data 契约约定 user / assistant 两键；不维护 location 等场景元数据，
-             场景与环境完全由 LLM 在叙事文本与检索中自然感知；
+             context_data 契约约定 user / assistant 两键；L4 仅渲染 2 行【当前时空】，
+             模组情境目录按活跃卡数在直出与分组地图双模式间切换；
              为保证近程对话完整，主 Agent 每轮统一经 apply_turn_change 落库（空 diff 也写轮）
 """
 
@@ -19,6 +19,7 @@ from src.agent.module_importer import get_module_blueprint_text
 from src.core.config import get_settings
 from src.core.exceptions import WorldNotFoundError
 from src.core.prompts import get_prompt
+from src.rules.skill_loader import render_rule_skills_catalog
 
 # ====================================================================
 # 元认知指令（System）
@@ -34,6 +35,11 @@ _BLUEPRINT_PLACEHOLDER = "（当前模组未生成全局故事大纲）"
 _PROFILE_PLACEHOLDER = "（暂无玩家风格侧写，按自然均衡节奏引导）"
 _RECAP_PLACEHOLDER = "（暂无前情提要）"
 _RECENT_PLACEHOLDER = "（暂无历史对话）"
+
+# 静态目录标题：L1 规则技能目录与 L2/L3 之后的模组情境目录
+_RULE_SKILLS_HEADER = "【CoC 规则技能目录】"
+_STORYLETS_HEADER = "【模组情境目录（Storylets）】"
+_DEFAULT_CATALOG_INLINE_THRESHOLD = 35
 
 
 # ====================================================================
@@ -52,12 +58,10 @@ class ContextBundle:
     action: Optional[str] = None        # 本轮玩家行动（原样保留）
     pc_count: int = 0                   # 实际渲染的调查员数
     recent_count: int = 0               # 实际渲染的对话轮数
-    scene_key: str = ""                 # 当前活跃场景标识（空 = 无活跃场景）
-    scene_name: str = ""                # 场景名（渲染用）
-    has_scene_note: bool = False        # 是否注入真实手记（占位时为 False）
     has_blueprint: bool = False         # 是否读到非空全局故事大纲
     has_table_profile: bool = False     # 是否读到非空玩家风格侧写
-    storylet_ids: List[str] = field(default_factory=list)  # 本轮注入 L4 的切片 id 列表
+    storylet_catalog_mode: str = "none"  # 目录模式：none / inline / grouped
+    storylet_active_count: int = 0      # 当前活跃 Storylet 总数
     token_budget: Dict[str, int] = field(default_factory=dict)  # 四层 Token 估算与总计
 
     @property
@@ -193,28 +197,21 @@ def _render_flags(game_phase: str, flags: Dict[str, Any]) -> str:
     return "\n".join(lines) or "（暂无）"
 
 
-def _render_scene(
-    storage, world_id: str, active_scene_key: str
-) -> tuple[str, str, str, bool]:
-    """【场景手记】渲染；无活跃场景或手记缺失时给占位（不阻断回合）。
-
-    底稿（base_note）原样透传，程序不解析其 Markdown。
-    返回 (文本块, scene_key, scene_name, 是否真实手记)。
-    """
-    if not active_scene_key:
-        return "（暂无场景手记）", "", "", False
-    note = storage.get_scene_note(world_id, active_scene_key)
-    if note is None:
-        # 状态：指针指向已删/不存在的手记——占位兼容，不回写、不报错
-        return "（暂无场景手记）", active_scene_key, "", False
-    name = str(note.get("scene_name") or active_scene_key)
-    block = "\n".join(
-        [
-            f"【场景手记：{name}】",
-            str(note.get("base_note") or "").strip() or "（底稿为空）",
-        ]
+def _render_scene_state(world: Dict[str, Any]) -> str:
+    """L4 两行【当前时空】：从 world.scene_state 渲染时间/地点/在场，全空给占位。"""
+    state = world.get("scene_state")
+    if not isinstance(state, dict):
+        state = {}
+    time_text = str(state.get("time") or "").strip()
+    location_text = str(state.get("location") or "").strip()
+    present_text = str(state.get("present") or "").strip()
+    if not (time_text or location_text or present_text):
+        return "【当前时空】\n（待确立）"
+    line = (
+        f"时间：{time_text or '未定'}｜地点：{location_text or '未定'}"
+        f"｜在场：{present_text or '未定'}"
     )
-    return block, active_scene_key, name, True
+    return f"【当前时空】\n{line}"
 
 
 # ====================================================================
@@ -249,38 +246,92 @@ def _render_memory_layer(world: Dict[str, Any]) -> Tuple[str, bool]:
     return block, has_profile
 
 
-def _render_matched_storylets(
-    matched_storylets: Optional[List[Dict[str, Any]]]
-) -> str:
-    """本轮触发切片渲染：仅在非空时拼装小节，空则返回空串不占位。"""
-    if not matched_storylets:
-        return ""
-    lines: List[str] = ["【本轮触发切片】"]
-    for card in matched_storylets:
-        if not isinstance(card, dict):
-            continue
-        sid = str(card.get("id") or "").strip()
-        title = str(card.get("title") or "").strip() or sid or "（无标题）"
-        when = str(card.get("when_cond") or card.get("when") or "").strip()
-        content = str(card.get("content") or "").strip()
-        header = f"- {title}" + (f"（{sid}）" if sid else "")
-        if when:
-            header += f"｜触发条件：{when}"
-        lines.append(header)
-        if content:
-            lines.append(content)
-    if len(lines) == 1:
-        return ""
-    return "\n".join(lines)
+def _catalog_inline_threshold() -> int:
+    """读取直出/分组地图切换阈值（默认 35），配置异常时回落默认值。"""
+    try:
+        value = int(
+            get_settings().get(
+                "context.storylets.catalog_inline_threshold",
+                _DEFAULT_CATALOG_INLINE_THRESHOLD,
+            )
+        )
+    except (TypeError, ValueError):
+        return _DEFAULT_CATALOG_INLINE_THRESHOLD
+    return max(0, value)
+
+
+def _storylet_scope(card: Dict[str, Any]) -> str:
+    """卡片分组名：缺失或空白回落为全局。"""
+    return str(card.get("scope") or "").strip() or "全局"
+
+
+def _storylet_when(card: Dict[str, Any]) -> str:
+    """卡片触发条件：兼容存储列 when_cond 与模板键 when。"""
+    return str(card.get("when_cond") or card.get("when") or "").strip()
+
+
+def _render_storylets_catalog_cards(
+    cards: List[Dict[str, Any]], threshold: int
+) -> Tuple[str, str]:
+    """渲染活跃切片目录，返回 (目录文本, 模式 none/inline/grouped)。"""
+    if not cards:
+        return "", "none"
+    if len(cards) <= threshold:
+        # 状态：直出模式——按 scope 稳定排序，每张一行给 id/scope/title/when
+        ordered = sorted(cards, key=_storylet_scope)
+        lines: List[str] = []
+        for card in ordered:
+            sid = str(card.get("id") or "").strip()
+            scope = _storylet_scope(card)
+            title = str(card.get("title") or "").strip() or sid or "（无标题）"
+            lines.append(f"- [{sid}] ({scope}) {title}｜{_storylet_when(card)}")
+        return f"{_STORYLETS_HEADER}\n" + "\n".join(lines), "inline"
+    # 状态：大模组分组地图模式——按 scope 聚合顶层地图，提示用 list_storylets 下钻
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for card in cards:
+        groups.setdefault(_storylet_scope(card), []).append(card)
+    lines = []
+    for scope in sorted(groups):
+        group_cards = groups[scope]
+        titles = [
+            str(card.get("title") or "").strip()
+            or str(card.get("id") or "").strip()
+            or "（无标题）"
+            for card in group_cards[:5]
+        ]
+        lines.append(
+            f"- {scope}（{len(group_cards)}张）：{'、'.join(titles)}…"
+        )
+    lines.append(
+        "（活跃卡较多，已折叠为分组地图；按需调用 list_storylets(scope=...) "
+        "探查局部清单后再 open_storylet。）"
+    )
+    return f"{_STORYLETS_HEADER}\n" + "\n".join(lines), "grouped"
+
+
+def _render_storylets_catalog(storage, world_id: str) -> str:
+    """读取活跃切片并渲染目录；空池返回空串不占位。"""
+    cards = storage.list_storylets(world_id, status="active")
+    text, _ = _render_storylets_catalog_cards(cards, _catalog_inline_threshold())
+    return text
+
+
+def _with_rule_skills_catalog(meta: str) -> str:
+    """在 L1 系统提示末尾拼入 CoC 规则技能目录；已包含时不重复追加。"""
+    if _RULE_SKILLS_HEADER in meta:
+        return meta
+    catalog = render_rule_skills_catalog()
+    if not catalog:
+        return meta
+    block = f"{_RULE_SKILLS_HEADER}\n{catalog}"
+    return f"{meta}\n\n{block}" if meta else block
 
 
 def _render_tail_static_layer(
     world: Dict[str, Any],
     pcs: List[dict],
-    scene_block: str,
-    matched_storylets: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
-    """L4 每轮热态静态段：全局标志、调查员状态、场景手记与触发切片按序拼接。"""
+    """L4 每轮热态静态段：全局标志、调查员状态与 2 行当前时空按序拼接。"""
     flags_block = "【全局标志】\n" + _render_flags(
         world.get("game_phase") or "", world.get("global_flags") or {}
     )
@@ -291,29 +342,27 @@ def _render_tail_static_layer(
         pcs_block = "【调查员状态】\n" + "\n".join(pc_lines)
     else:
         pcs_block = "【调查员状态】\n（暂无绑定调查员）"
-    parts = [flags_block, pcs_block]
-    if scene_block:
-        parts.append(scene_block)
-    storylet_block = _render_matched_storylets(matched_storylets)
-    if storylet_block:
-        parts.append(storylet_block)
-    return "\n\n".join(parts)
+    return "\n\n".join([flags_block, pcs_block, _render_scene_state(world)])
 
 
 def _render_snapshot(
     world: Dict[str, Any],
     pcs: List[dict],
-    scene_block: str = "",
+    catalog_block: str = "",
     blueprint_block: Optional[str] = None,
     memory_block: Optional[str] = None,
 ) -> str:
-    """快照文本：先全局故事大纲，再前情提要与玩家风格侧写，最后热态静态段。"""
+    """快照文本：全局故事大纲、前情提要与玩家风格侧写、情境目录、热态静态段。"""
     if blueprint_block is None:
         blueprint_block, _ = _render_blueprint_layer(world)
     if memory_block is None:
         memory_block, _ = _render_memory_layer(world)
-    tail = _render_tail_static_layer(world, pcs, scene_block)
-    return "\n\n".join([blueprint_block, memory_block, tail])
+    tail = _render_tail_static_layer(world, pcs)
+    parts = [blueprint_block, memory_block]
+    if catalog_block:
+        parts.append(catalog_block)
+    parts.append(tail)
+    return "\n\n".join(parts)
 
 
 def _render_recent(turns: List[dict]) -> tuple[str, int]:
@@ -368,36 +417,42 @@ def assemble(
     action: Optional[str] = None,
     limit: Optional[int] = None,
     system: Optional[str] = None,
-    matched_storylets: Optional[List[Dict[str, Any]]] = None,
 ) -> ContextBundle:
     """装配主 Agent 初始上下文；世界不存在抛 WorldNotFoundError。
 
     limit 为近程对话注入轮数，缺省取 config.context.assembler.recent_turns（默认 10）；
     system 可覆盖默认元认知指令（测试与多场景定制用）；
-    matched_storylets 非空时在 L4 场景手记之后、近程对话之前注入触发切片。
+    L1 末尾统一附加 CoC 规则技能目录，L2/L3 之后按活跃卡数注入模组情境目录，
+    L4 静态段只渲染全局标志、调查员状态与 2 行当前时空。
     """
     world = storage.get_world(world_id)
     if world is None:
         raise WorldNotFoundError(f"世界不存在: {world_id}，请先 ensure_world 创建")
     # 状态：system 未显式传入时每次动态读配置（热重载生效），不再吃 import 时快照
     meta = system if system is not None else get_prompt("director.system")
+    meta = _with_rule_skills_catalog(meta)
     if limit is None:
         limit = int(get_settings().get("context.assembler.recent_turns", 10))
     turns = storage.get_recent_turns(world_id, limit=limit)
     pcs = _collect_pcs(storage, world_id, world.get("player_ids") or [])
-    scene_block, scene_key, scene_name, has_scene_note = _render_scene(
-        storage, world_id, world.get("active_scene_key") or ""
-    )
     blueprint_block, has_blueprint = _render_blueprint_layer(world)
     memory_block, has_table_profile = _render_memory_layer(world)
-    tail_static = _render_tail_static_layer(
-        world, pcs, scene_block, matched_storylets
+    storylet_cards = storage.list_storylets(world_id, status="active")
+    catalog_block, catalog_mode = _render_storylets_catalog_cards(
+        storylet_cards, _catalog_inline_threshold()
     )
-    snapshot = "\n\n".join([blueprint_block, memory_block, tail_static])
+    tail_static = _render_tail_static_layer(world, pcs)
+    snapshot_parts = [blueprint_block, memory_block]
+    if catalog_block:
+        snapshot_parts.append(catalog_block)
+    snapshot_parts.append(tail_static)
+    snapshot = "\n\n".join(snapshot_parts)
     recent, recent_count = _render_recent(turns)
     action_block = f"【本轮行动】\n{action}" if action else ""
     prompt = _build_prompt(snapshot, recent, action)
-    l4_text = "\n\n".join(p for p in (tail_static, recent, action_block) if p)
+    l4_text = "\n\n".join(
+        p for p in (catalog_block, tail_static, recent, action_block) if p
+    )
     token_budget = {
         "l1_static": estimate_tokens(meta),
         "l2_blueprint": estimate_tokens(blueprint_block),
@@ -418,15 +473,9 @@ def assemble(
         action=action,
         pc_count=len(pcs),
         recent_count=recent_count,
-        scene_key=scene_key,
-        scene_name=scene_name,
-        has_scene_note=has_scene_note,
         has_blueprint=has_blueprint,
         has_table_profile=has_table_profile,
-        storylet_ids=[
-            str(card.get("id"))
-            for card in (matched_storylets or [])
-            if isinstance(card, dict) and card.get("id")
-        ],
+        storylet_catalog_mode=catalog_mode,
+        storylet_active_count=len(storylet_cards),
         token_budget=token_budget,
     )

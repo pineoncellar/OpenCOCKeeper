@@ -5,7 +5,8 @@
 @Note     :   注入参数剥离——world_id / turn_num 由调度器运行时注入，不暴露给模型填写，
              杜绝跨世界/错轮次；check_and_update_stats 复用 src.tools.schemas 的
              parameters 但剔除注入字段；build_tool_schemas 产出可直接喂 call_llm(tools=)；
-             search_module 保留在全集内（开场 Agent 按键取它），只从主 Agent 清单侧过滤
+             search_module 保留在全集内（开场 Agent 按键取它），只从主 Agent 清单侧过滤；
+              list_storylets / open_storylet / read_rule_skill 为本地毫秒级只读翻书工具
 """
 
 from __future__ import annotations
@@ -123,6 +124,52 @@ def _search_rule_schema() -> Dict[str, Any]:
     }
 
 
+def _list_storylets_schema() -> Dict[str, Any]:
+    """list_storylets 的 parameters：模型可按分组或关键词探查活跃切片目录。"""
+    return {
+        "type": "object",
+        "properties": {
+            "scope": {
+                "type": "string",
+                "description": get_prompt("params.list_storylets.scope"),
+            },
+            "query": {
+                "type": "string",
+                "description": get_prompt("params.list_storylets.query"),
+            },
+        },
+    }
+
+
+def _open_storylet_schema() -> Dict[str, Any]:
+    """open_storylet 的 parameters：模型给出要翻开的切片 ID 列表。"""
+    return {
+        "type": "object",
+        "properties": {
+            "ids": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": get_prompt("params.open_storylet.ids"),
+            },
+        },
+        "required": ["ids"],
+    }
+
+
+def _read_rule_skill_schema() -> Dict[str, Any]:
+    """read_rule_skill 的 parameters：模型给出规则技能卡 ID。"""
+    return {
+        "type": "object",
+        "properties": {
+            "skill_id": {
+                "type": "string",
+                "description": get_prompt("params.read_rule_skill.skill_id"),
+            },
+        },
+        "required": ["skill_id"],
+    }
+
+
 def _start_combat_schema() -> Dict[str, Any]:
     """start_combat 的 parameters：模型声明参战实体、交战方式与补注册面板。
 
@@ -166,20 +213,6 @@ def _start_combat_schema() -> Dict[str, Any]:
     }
 
 
-def _switch_scene_schema() -> Dict[str, Any]:
-    """switch_scene 的 parameters：模型只填目标场景的自然语言名。"""
-    return {
-        "type": "object",
-        "properties": {
-            "target_scene": {
-                "type": "string",
-                "description": get_prompt("params.switch_scene.target_scene"),
-            },
-        },
-        "required": ["target_scene"],
-    }
-
-
 def _query_archivist_schema() -> Dict[str, Any]:
     """query_archivist 的 parameters：模型只填单步速查问题。"""
     return {
@@ -208,13 +241,15 @@ def build_tool_schemas() -> List[Dict[str, Any]]:
         _function("manage_tags", _manage_tags_schema()),
         _function("get_pc_background", _get_pc_background_schema()),
         _function("search_rule", _search_rule_schema()),
+        _function("list_storylets", _list_storylets_schema()),
+        _function("open_storylet", _open_storylet_schema()),
+        _function("read_rule_skill", _read_rule_skill_schema()),
         _function("start_combat", _start_combat_schema()),
-        _function("switch_scene", _switch_scene_schema()),
         _function("query_archivist", _query_archivist_schema()),
     ]
 
 
-# 主 Agent 不再直连模组检索：场景与长文检索一律经 switch_scene / query_archivist；
+# 主 Agent 不再直连模组检索：模组原文按需经 local storylet 目录与 query_archivist 兜底；
 # 开场 Agent 仍按键取 search_module，故它必须留在全集内，只从主 Agent 清单侧过滤
 _MAIN_AGENT_EXCLUDED = frozenset({"search_module"})
 

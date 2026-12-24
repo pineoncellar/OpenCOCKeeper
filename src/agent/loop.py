@@ -23,6 +23,7 @@ from src.webui.trace_engine import (
     make_converge_event,
     make_llm_request_event,
     make_llm_response_event,
+    make_storylets_opened_event,
     make_tool_call_event,
     make_tool_result_event,
 )
@@ -50,10 +51,12 @@ def _brief_args(arguments: Optional[dict], limit: int = 60) -> str:
 ToolFunc = Callable[..., Dict[str, Any]]
 
 # 检索类工具：信息获取型调用，反复执行易陷入"永远查不够"的循环
-# query_archivist 按设计稿第十节计入收敛计数，防重演 2026-08-09 的"反复检索不交卷"触顶；
-# switch_scene 不入列（第十四节之四有意搁置延迟护栏）——现阶段允许高延迟，
-# 真实链路脚本只对单轮调用次数做观测
-_SEARCH_TOOLS = frozenset({"search_module", "query_memory", "search_rule", "query_archivist"})
+# query_archivist 计入收敛计数，防反复检索不交卷触顶；
+# open_storylet / read_rule_skill 为明确目标直读，不纳入漫无目的检索计数
+_SEARCH_TOOLS = frozenset({
+    "search_module", "query_memory", "search_rule", "query_archivist",
+    "list_storylets",
+})
 
 # 检索累计次数达到该阈值后，向消息流注入收敛提示，工程侧强制引导模型交卷
 CONVERGE_HINT_AFTER = 4
@@ -87,6 +90,8 @@ class ToolRunner:
         self.pending_attack: Optional[dict] = None
         # 战斗结算的行动者白名单（Combat Agent 用，防越权代打与一轮多动）
         self.actor_pool: Optional[set] = None
+        # 本轮主 Agent 实际翻开的有效 Storylet 卡片（按 ID 去重），供回合后局部结算
+        self.opened_storylets: List[Dict[str, Any]] = []
 
     def register(self, name: str, fn: ToolFunc) -> None:
         """注册工具：fn 接收 (模型参数..., **inject)，返回 dict。"""
@@ -111,6 +116,10 @@ class ToolRunner:
     def reset_pending_attack(self) -> None:
         """清空本轮记录的挂起攻击（新一轮决策前调用）。"""
         self.pending_attack = None
+
+    def reset_opened_storylets(self) -> None:
+        """清空本轮翻开的 Storylet 卡片记录（新一轮决策前调用）。"""
+        self.opened_storylets.clear()
 
     async def execute(self, name: str, arguments: dict, **inject) -> dict:
         """执行指定工具并返回可见结果；未知工具/执行异常返回错误镜像而非抛出。
@@ -232,6 +241,122 @@ async def _run_search_rule_tool(**kwargs: Any) -> dict:
     }
 
 
+def _storylet_card_payload(card: Dict[str, Any], *, with_content: bool = False) -> dict:
+    """把存储行的 Storylet 归一为工具返回卡片：when 字段对齐模型契约。"""
+    payload = {
+        "id": str(card.get("id") or ""),
+        "scope": str(card.get("scope") or "全局"),
+        "title": str(card.get("title") or ""),
+        "when": str(card.get("when_cond") or card.get("when") or ""),
+        "repeatable": bool(card.get("repeatable")),
+    }
+    if with_content:
+        payload["content"] = str(card.get("content") or "")
+    return payload
+
+
+def _normalize_storylet_ids(raw: Any, limit: int = 5) -> List[str]:
+    """去重并截断切片 ID 列表：容忍单字符串输入，最多保留 limit 个。"""
+    if raw is None:
+        items: List[Any] = []
+    elif isinstance(raw, str):
+        items = [raw]
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        items = [raw]
+    ordered: List[str] = []
+    seen: set = set()
+    for item in items:
+        sid = str(item or "").strip()
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        ordered.append(sid)
+        if len(ordered) >= limit:
+            break
+    return ordered
+
+
+def _run_list_storylets(storage, **kwargs: Any) -> dict:
+    """list_storylets 工具实现：本地检索活跃切片目录，仅返回元数据不含正文。"""
+    world_id = str(kwargs.get("world_id") or "")
+    scope = str(kwargs.get("scope") or "").strip() or None
+    query = str(kwargs.get("query") or "").strip() or None
+    cards = storage.search_storylets(
+        world_id, scope=scope, query=query, status="active", limit=30
+    )
+    items = [_storylet_card_payload(card) for card in cards]
+    return {"ok": True, "count": len(items), "cards": items}
+
+
+async def _run_open_storylet(storage, runner, **kwargs: Any) -> dict:
+    """open_storylet 工具实现：按 ID 翻开活跃切片正文并记录本轮实际翻开卡片。"""
+    world_id = str(kwargs.get("world_id") or "")
+    turn_num = int(kwargs.get("turn_num") or 0)
+    ids = _normalize_storylet_ids(kwargs.get("ids"))
+    if not ids:
+        return {
+            "ok": False,
+            "error": "ids 不能为空，请提供 1~5 个切片 ID",
+            "cards": [],
+            "missing_ids": [],
+        }
+    found = storage.get_storylets_by_ids(world_id, ids)
+    active_by_id = {
+        str(card.get("id")): card
+        for card in found
+        if card.get("status") == "active"
+    }
+    missing = [sid for sid in ids if sid not in active_by_id]
+    opened = [active_by_id[sid] for sid in ids if sid in active_by_id]
+    # 状态：只登记本轮实际翻开的有效卡片，按 ID 去重供回合后局部结算
+    recorded_ids = {
+        str(card.get("id"))
+        for card in runner.opened_storylets
+        if isinstance(card, dict) and card.get("id")
+    }
+    for card in opened:
+        cid = str(card.get("id") or "")
+        if cid and cid not in recorded_ids:
+            runner.opened_storylets.append(card)
+            recorded_ids.add(cid)
+    await get_trace_bus().publish(
+        make_storylets_opened_event(
+            [str(card.get("id") or "") for card in opened],
+            world_id=world_id,
+            turn_num=turn_num,
+        )
+    )
+    return {
+        "ok": True,
+        "cards": [_storylet_card_payload(card, with_content=True) for card in opened],
+        "missing_ids": missing,
+    }
+
+
+def _run_read_rule_skill(**kwargs: Any) -> dict:
+    """read_rule_skill 工具实现：从本地规则技能包读取指定卡全文。"""
+    from src.rules import skill_loader
+
+    skill_id = str(kwargs.get("skill_id") or "").strip()
+    data = skill_loader.read_rule_skill(skill_id)
+    if data is None:
+        available = [item["id"] for item in skill_loader.list_rule_skills()]
+        return {
+            "ok": False,
+            "error": f"未知规则技能: {skill_id or '(空)'}",
+            "available_ids": available,
+        }
+    return {
+        "ok": True,
+        "id": data["id"],
+        "title": data["title"],
+        "when": data["when"],
+        "content": data["content"],
+    }
+
+
 def _run_start_combat(storage, runner, **kwargs: Any) -> dict:
     """start_combat 工具实现：补注册未登记怪物 → 建立战斗轮 → 回填战场切片。
 
@@ -297,40 +422,8 @@ def _run_start_combat(storage, runner, **kwargs: Any) -> dict:
 
 
 # ====================================================================
-# 场景手记两工具（Archivist 门面）
+# 档案官单步速查工具
 # ====================================================================
-
-
-async def _run_switch_scene(
-    storage, llm: Optional[Any] = None, tier: Optional[str] = None, **kwargs: Any
-) -> dict:
-    """switch_scene 工具实现：交给 Archivist 建档/重返核验，回权威入口快照。
-
-    建档需读模组并调 LLM 抽取场景手记，故依赖 llm/tier（由 Director 透传）；
-    未配置时回可读错误镜像（不抛），由主 Agent 改用 query_archivist 或直接交卷。
-    """
-    if llm is None:
-        return {"ok": False, "error": "switch_scene 未配置 LLM（建档需要模型抽取场景手记）"}
-    from src.agent.scene import orchestrate_scene
-
-    world = storage.get_world(kwargs["world_id"]) or {}
-    result = await orchestrate_scene(
-        storage,
-        llm,
-        tier,
-        kwargs["world_id"],
-        kwargs.get("target_scene") or "",
-        module_name=world.get("module_name") or "",
-        turn_num=int(kwargs.get("turn_num") or 0),
-    )
-    return {
-        "ok": True,
-        "scene_key": result.scene_key,
-        "scene_name": result.scene_name,
-        "arrival_snapshot": result.arrival_snapshot,
-        "needs_update": result.needs_update,
-        "created": result.created,
-    }
 
 
 async def _run_query_archivist(
@@ -340,7 +433,7 @@ async def _run_query_archivist(
     tier: Optional[str] = None,
     **kwargs: Any,
 ) -> dict:
-    """query_archivist 工具实现：单步速查手记未覆盖的冷门事实（无嵌套工具闭环）。"""
+    """query_archivist 工具实现：单步速查切片目录未覆盖的冷门事实（无嵌套工具闭环）。"""
     if llm is None:
         return {"ok": False, "error": "query_archivist 未配置 LLM（单步抽取需要模型）"}
     from src.agent.scene import quick_lookup
@@ -366,16 +459,16 @@ def build_default_runner(
     llm: Optional[Any] = None,
     tier: Optional[str] = None,
 ) -> ToolRunner:
-    """构造注册原子工具的 ToolRunner。
+    """构造注册主 Agent 工具的 ToolRunner。
 
     storage: Storage 门面；memory: Memory 门面（query_memory 用，可为 None）；
     rng: 测试注入的确定骰序（透传给 check_and_update_stats）；
-    llm / tier: 场景手记（switch_scene / query_archivist）建档所需模型与档位，
-    由 Director 透传；缺省 None 时这两个工具回可读错误镜像。
-    除 search_module/query_memory/search_rule/switch_scene/query_archivist 外均为纯计算不写库，
+    llm / tier: query_archivist 单步速查所需模型与档位，由 Director 透传；
+    缺省 None 时该工具回可读错误镜像。
+    除 search_module/query_memory/search_rule/query_archivist 外均为纯计算不写库，
     state_diff 收集在 runner.collected_diffs；search_rule 为纯只读零副作用。
     search_module 仍注册但不在主 Agent schema 内（见 schemas._MAIN_AGENT_EXCLUDED）——
-    它只服务开场 Agent 与既有检索回归用例，Director 侧改由场景工具承担。
+    它只服务开场 Agent 与既有检索回归用例，Director 侧改由模组情境目录与 query_archivist 承担。
     """
     from src.tools.check_and_update_stats import check_and_update_stats as _stats
     from src.tools.manage_tags import manage_tags as _tags
@@ -438,10 +531,12 @@ def build_default_runner(
     runner.register("manage_tags", _run_tags)
     runner.register("get_pc_background", lambda **kw: _run_pc_background_tool(storage, **kw))
     runner.register("search_rule", _run_search_rule_tool)
-    runner.register("start_combat", lambda **kw: _run_start_combat(storage, runner, **kw))
+    runner.register("list_storylets", lambda **kw: _run_list_storylets(storage, **kw))
     runner.register(
-        "switch_scene", lambda **kw: _run_switch_scene(storage, llm=llm, tier=tier, **kw)
+        "open_storylet", lambda **kw: _run_open_storylet(storage, runner, **kw)
     )
+    runner.register("read_rule_skill", _run_read_rule_skill)
+    runner.register("start_combat", lambda **kw: _run_start_combat(storage, runner, **kw))
     runner.register(
         "query_archivist",
         lambda **kw: _run_query_archivist(

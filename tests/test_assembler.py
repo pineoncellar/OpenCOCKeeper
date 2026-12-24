@@ -47,9 +47,11 @@ def test_assemble_basic(storage, world_id):
     _seed(storage, world_id)
     bundle = assemble(storage, world_id, action="搜查酒窖")
     assert isinstance(bundle, ContextBundle)
-    assert bundle.system == DEFAULT_SYSTEM
+    assert DEFAULT_SYSTEM in bundle.system
     assert "总导演与规则裁决者" in bundle.system
     assert "严禁凭空脑补" in bundle.system
+    assert "【CoC 规则技能目录】" in bundle.system
+    assert "[checks_and_push]" in bundle.system
     assert "【前情提要】" in bundle.snapshot and "马车夫失踪案" in bundle.snapshot
     assert "费莉西蒂" in bundle.snapshot and "11/12" in bundle.snapshot
     assert "侦查60" in bundle.snapshot  # 技能表必须渲染进快照，供主 Agent 直接使用
@@ -139,10 +141,11 @@ def test_assemble_recent_limit(storage, world_id):
 
 
 def test_assemble_custom_system(storage, world_id):
-    """自定义元认知：system 参数整体覆盖默认模板。"""
+    """自定义元认知：system 参数覆盖默认模板，但 L1 末尾仍附加规则技能目录。"""
     bundle = assemble(storage, world_id, system="自定义指令")
-    assert bundle.system == "自定义指令"
+    assert bundle.system.startswith("自定义指令")
     assert DEFAULT_SYSTEM not in bundle.system
+    assert "【CoC 规则技能目录】" in bundle.system
 
 
 def test_assemble_missing_world(storage):
@@ -152,69 +155,115 @@ def test_assemble_missing_world(storage):
 
 
 # ====================================================================
-# 场景手记注入
+# Storylets 双模式目录与当前时空
 # ====================================================================
 
 
-def _seed_scene(storage, world_id, **note_overrides) -> str:
-    note = {
-        "scene_name": "玛丽家",
-        "base_note": "# 场景手记：玛丽家\n### 1. 场景风貌与公开陈设\n- 环境基调：阴冷潮湿",
-        "arrival_snapshot": "双层木构旧宅，窗帘紧闭",
-    }
-    note.update(note_overrides)
-    storage.upsert_scene_note(world_id, "scene_0001", **note)
-    storage.set_active_scene_key(world_id, "scene_0001")
-    return "scene_0001"
+def _sample_storylets(count: int, scope: str = "玛丽家") -> list[dict]:
+    return [
+        {
+            "id": f"s_{index:02d}",
+            "scope": scope,
+            "title": f"卡片{index}",
+            "when": f"玩家触发第{index}个情境",
+            "content": f"第{index}张卡片的正文内容。",
+            "repeatable": True,
+        }
+        for index in range(count)
+    ]
 
 
-def test_assemble_injects_scene_note_only(storage, world_id):
-    """场景手记只渲染标题与底稿，不含线索门禁段落。"""
-    _seed_scene(storage, world_id)
-    bundle = assemble(storage, world_id, action="环视四周")
-    assert "【场景手记：玛丽家】" in bundle.prompt
-    assert "环境基调：阴冷潮湿" in bundle.prompt  # 底稿原样透传
-    assert "【线索门禁】" not in bundle.prompt
-    assert bundle.has_scene_note is True
-    assert bundle.scene_key == "scene_0001"
-    assert bundle.scene_name == "玛丽家"
-
-
-def test_assemble_scene_note_placed_before_recent(storage, world_id):
-    """注入位置：物理快照末尾、近程对话之前。"""
-    _seed_scene(storage, world_id)
-    _seed(storage, world_id, turns=3)
+def test_storylets_catalog_empty_mode_none(storage, world_id):
     bundle = assemble(storage, world_id)
-    assert "【场景手记：玛丽家】" in bundle.snapshot  # 属于快照段
-    assert "【场景手记：玛丽家】" not in bundle.recent
-    first_recent_line = bundle.recent.splitlines()[0]
-    assert bundle.prompt.index("【场景手记：玛丽家】") < bundle.prompt.index(first_recent_line)
+    assert bundle.storylet_catalog_mode == "none"
+    assert bundle.storylet_active_count == 0
+    assert "【模组情境目录（Storylets）】" not in bundle.prompt
 
 
-def test_assemble_placeholder_without_active_scene(storage, world_id):
+def test_storylets_catalog_inline_mode_sorted_by_scope(storage, world_id):
+    storage.seed_storylets(
+        world_id,
+        [
+            {
+                "id": "s_house",
+                "scope": "玛丽家",
+                "title": "窗后身影",
+                "when": "玩家在玛丽家外张望",
+                "content": "窗后有人影晃动。",
+                "repeatable": True,
+            },
+            {
+                "id": "s_town",
+                "scope": "镇上与警局",
+                "title": "警局传闻",
+                "when": "玩家去警局打听",
+                "content": "警员神色闪烁。",
+                "repeatable": True,
+            },
+        ],
+    )
     bundle = assemble(storage, world_id)
-    assert "（暂无场景手记）" in bundle.prompt
-    assert bundle.has_scene_note is False
-    assert bundle.scene_key == ""
+    assert bundle.storylet_catalog_mode == "inline"
+    assert bundle.storylet_active_count == 2
+    block = bundle.snapshot.split("【模组情境目录（Storylets）】", 1)[1]
+    assert "- [s_town] (镇上与警局) 警局传闻｜玩家去警局打听" in block
+    assert "- [s_house] (玛丽家) 窗后身影｜玩家在玛丽家外张望" in block
+    assert block.index("[s_house]") < block.index("[s_town]")
+    # 状态：目录位于 L2/L3 之后、当前时空之前
+    assert bundle.snapshot.index("【模组情境目录（Storylets）】") < bundle.snapshot.index("【全局标志】")
+    assert "【场景手记" not in bundle.prompt
+    assert "【本轮触发切片】" not in bundle.prompt
 
 
-def test_assemble_placeholder_when_note_missing(storage, world_id):
-    """指针指向不存在的手记：渲染占位、不抛错、不阻断回合。"""
-    storage.set_active_scene_key(world_id, "scene_9999")
+def test_storylets_catalog_boundary_35_inline_and_36_grouped(storage, world_id):
+    storage.seed_storylets(world_id, _sample_storylets(35))
+    assert assemble(storage, world_id).storylet_catalog_mode == "inline"
+    storage.seed_storylets(
+        world_id,
+        [
+            {
+                "id": "s_extra",
+                "scope": "镇上与警局",
+                "title": "额外卡片",
+                "when": "玩家前往警局",
+                "content": "额外正文。",
+                "repeatable": True,
+            }
+        ],
+    )
     bundle = assemble(storage, world_id)
-    assert "（暂无场景手记）" in bundle.prompt
-    assert bundle.has_scene_note is False
-    assert bundle.scene_key == "scene_9999"
+    assert bundle.storylet_catalog_mode == "grouped"
+    assert bundle.storylet_active_count == 36
+    assert "【模组情境目录（Storylets）】" in bundle.prompt
+    assert "list_storylets(scope=...)" in bundle.prompt
+    assert "- 玛丽家（35张）：卡片0、卡片1、卡片2、卡片3、卡片4…" in bundle.prompt
+    assert "- 镇上与警局（1张）：额外卡片…" in bundle.prompt
+    assert "- [s_00]" not in bundle.prompt
 
 
-def test_director_system_has_scene_discipline(storage, world_id):
-    """主 Agent 纪律：场景段落就位，且不再直连 search_module。"""
+def test_assemble_scene_state_two_lines_placeholder_and_values(storage, world_id):
+    empty = assemble(storage, world_id)
+    assert "【当前时空】\n（待确立）" in empty.prompt
+    storage.set_scene_state(
+        world_id, {"time": "雨夜", "location": "玛丽家", "present": "玛丽、调查员"}
+    )
+    bundle = assemble(storage, world_id)
+    assert "【当前时空】\n时间：雨夜｜地点：玛丽家｜在场：玛丽、调查员" in bundle.prompt
+    assert "【场景手记" not in bundle.prompt
+
+
+def test_director_system_has_progressive_disclosure(storage, world_id):
+    """主 Agent 纪律：渐进披露工作流就位，且不再直连 search_module。"""
     from src.core.prompts import get_prompt
 
     text = get_prompt("director.system")
-    assert "【场景与线索纪律】" in text
-    for token in ("switch_scene", "query_archivist", "arrival_snapshot"):
+    assert "渐进披露" in text
+    for token in (
+        "list_storylets", "open_storylet", "read_rule_skill", "query_archivist",
+        "scene_state", "hidden_notes",
+    ):
         assert token in text
+    assert "switch_scene" not in text
     assert "reveal_clue" not in text
     assert "【线索门禁】" not in text
     assert "门禁" not in text
@@ -270,16 +319,32 @@ def test_assemble_four_layer_order_and_budget(storage, world_id, _tmp_modules):
         table_profile="偏好慢节奏沉浸，重视细节留白。",
     )
     _seed(storage, world_id, turns=1)
-    _seed_scene(storage, world_id)
+    storage.seed_storylets(
+        world_id,
+        [
+            {
+                "id": "s_house",
+                "scope": "玛丽家",
+                "title": "窗后身影",
+                "when": "玩家在玛丽家外张望",
+                "content": "窗后有人影晃动。",
+                "repeatable": True,
+            }
+        ],
+    )
+    storage.set_scene_state(
+        world_id, {"time": "雨夜", "location": "玛丽家", "present": "玛丽"}
+    )
     bundle = assemble(storage, world_id, action="搜查酒窖")
     prompt = bundle.prompt
     order = [
         "【全局故事大纲】",
         "【前情提要】",
         "【玩家风格侧写】",
+        "【模组情境目录（Storylets）】",
         "【全局标志】",
         "【调查员状态】",
-        "【场景手记：玛丽家】",
+        "【当前时空】",
         "第 1 轮 玩家：行动1",
         "【本轮行动】",
     ]

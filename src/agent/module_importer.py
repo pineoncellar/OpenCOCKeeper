@@ -174,7 +174,8 @@ def _normalize_storylets(raw: Any) -> List[Dict[str, Any]]:
     """把 LLM 输出或归档值归一化为合法 Storylet 模板列表。
 
     容忍 Markdown 代码块包裹与前后杂讯；只保留 id / when / content 均非空的条目，
-    按 id 去重并统一字段为 id / title / when / content / repeatable(bool)。
+    按 id 去重并统一字段为 id / scope / title / when / content / repeatable(bool)；
+    scope 清洗后为空或旧蓝图缺失该键时回落为「全局」。
     """
     items = _coerce_storylet_list(raw)
     if items is None:
@@ -195,9 +196,11 @@ def _normalize_storylets(raw: Any) -> List[Dict[str, Any]]:
             repeatable = repeatable_raw.strip().lower() in {"1", "true", "yes", "on"}
         else:
             repeatable = bool(repeatable_raw)
+        scope = str(item.get("scope") or "").strip() or "全局"
         normalized.append(
             {
                 "id": storylet_id,
+                "scope": scope,
                 "title": str(item.get("title") or "").strip(),
                 "when": when_cond,
                 "content": content,

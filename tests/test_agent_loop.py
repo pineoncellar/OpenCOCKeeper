@@ -3,7 +3,7 @@
 @File     :   test_agent_loop.py
 @Desc     :   主 Agent Function Calling 闭环测试：schema 注入剥离、ToolRunner 分发与
              state_diff 收集、run_tool_loop 收敛/触顶/失败路径（全程 fake LLM 零网络）
-@Note     :   工具清单为 6 原子工具（含 search_rule 只读规则检索）+ present_directive 收尾
+@Note     :   工具清单含主 Agent 目录/切片/规则技能/检定工具 + present_directive 收尾
 @Note     :   复用 conftest 的 storage/world_id/_tmp_modules/fake_llm 夹具；
              check_and_update_stats 走真实工具实现但注入固定随机源保证确定性
 """
@@ -37,6 +37,8 @@ def test_main_agent_schemas_includes_present_directive():
     assert names[-1] == "present_directive"
     # 对齐名字清单而非硬数字：日后增删工具不需连带改测试
     assert set(names) == set(main_agent_tool_names()) | {"present_directive"}
+    assert "switch_scene" not in names
+    assert "query_archivist" in names
 
 
 def test_build_tool_schemas_matches_tool_names():
@@ -126,7 +128,7 @@ async def test_runner_stats_strips_diff(storage, world_id):
     assert out["summary"]
     assert "state_diff" not in out  # 状态：diff 已抽出，不回填模型
     assert len(runner.collected_diffs) == 1  # 空 diff 也收集（本轮无状态变更）
-    # 状态：检定结果保留权威副本（回填模型用于写手记，副本供 Narrator 核对）
+    # 状态：检定结果保留权威副本（回填模型供核对，副本供 Narrator 核对）
     assert "check" in out  # 模型仍可见检定结果
     assert len(runner.collected_checks) == 1
     check = runner.collected_checks[0]
@@ -153,6 +155,207 @@ async def test_runner_tags_collects_diff(storage, world_id):
     assert len(runner.collected_diffs) == 1
     assert "pc_01" in runner.collected_diffs[0]["tags"]
     assert runner.collected_checks == []  # 无检定工具不产生 check
+
+
+# ====================================================================
+# Storylets 本地翻书与规则技能工具
+# ====================================================================
+
+
+def _seed_storylet_pool(storage, world_id):
+    storage.seed_storylets(
+        world_id,
+        [
+            {
+                "id": "s_window",
+                "scope": "玛丽家",
+                "title": "窗后身影",
+                "when": "玩家在玛丽家外张望",
+                "content": "窗帘后有个苍白身影一闪而过。",
+                "repeatable": True,
+            },
+            {
+                "id": "s_police",
+                "scope": "镇上与警局",
+                "title": "警局传闻",
+                "when": "玩家去警局打听失踪案",
+                "content": "值班警员神色躲闪，说卷宗被调走了。",
+                "repeatable": True,
+            },
+            {
+                "id": "s_retired",
+                "scope": "玛丽家",
+                "title": "旧卡片",
+                "when": "已被撤下的触发条件",
+                "content": "不应返回的旧正文。",
+                "repeatable": False,
+            },
+        ],
+    )
+    storage.apply_storylet_patches(
+        world_id, 0, [{"op": "retire", "id": "s_retired"}]
+    )
+
+
+async def test_runner_list_storylets_returns_metadata_only(storage, world_id):
+    _seed_storylet_pool(storage, world_id)
+    runner = build_default_runner(storage)
+    out = await runner.execute(
+        "list_storylets", {"scope": "玛丽家"}, world_id=world_id, turn_num=1
+    )
+    assert out["ok"] is True
+    assert out["count"] == 1
+    card = out["cards"][0]
+    assert card == {
+        "id": "s_window",
+        "scope": "玛丽家",
+        "title": "窗后身影",
+        "when": "玩家在玛丽家外张望",
+        "repeatable": True,
+    }
+    assert "content" not in card
+    queried = await runner.execute(
+        "list_storylets", {"query": "失踪"}, world_id=world_id, turn_num=1
+    )
+    assert [c["id"] for c in queried["cards"]] == ["s_police"]
+
+
+async def test_runner_open_storylet_active_only_and_dedup_records(storage, world_id):
+    _seed_storylet_pool(storage, world_id)
+    runner = build_default_runner(storage)
+    runner.reset_opened_storylets()
+    out = await runner.execute(
+        "open_storylet",
+        {"ids": ["s_window", "s_window", "s_police", "s_missing", "s_retired"]},
+        world_id=world_id,
+        turn_num=1,
+    )
+    assert out["ok"] is True
+    assert [c["id"] for c in out["cards"]] == ["s_window", "s_police"]
+    assert out["cards"][0]["content"] == "窗帘后有个苍白身影一闪而过。"
+    assert out["cards"][0]["scope"] == "玛丽家"
+    assert out["missing_ids"] == ["s_missing", "s_retired"]
+    assert [c["id"] for c in runner.opened_storylets] == ["s_window", "s_police"]
+
+    # 状态：重复翻开同一卡片不重复登记本轮实际翻开集合
+    again = await runner.execute(
+        "open_storylet",
+        {"ids": ["s_police", "s_window"]},
+        world_id=world_id,
+        turn_num=1,
+    )
+    assert again["ok"] is True
+    assert [c["id"] for c in runner.opened_storylets] == ["s_window", "s_police"]
+    runner.reset_opened_storylets()
+    assert runner.opened_storylets == []
+
+
+async def test_runner_open_storylet_truncates_to_five_and_rejects_empty(storage, world_id):
+    _seed_storylet_pool(storage, world_id)
+    storage.seed_storylets(
+        world_id,
+        [
+            {
+                "id": f"s_extra_{i}",
+                "scope": "镇上与警局",
+                "title": f"额外{i}",
+                "when": f"触发{i}",
+                "content": f"正文{i}",
+                "repeatable": True,
+            }
+            for i in range(4)
+        ],
+    )
+    runner = build_default_runner(storage)
+    ids = ["s_window", "s_police", "s_extra_0", "s_extra_1", "s_extra_2", "s_extra_3"]
+    out = await runner.execute(
+        "open_storylet", {"ids": ids}, world_id=world_id, turn_num=1
+    )
+    assert out["ok"] is True
+    assert [c["id"] for c in out["cards"]] == ids[:5]
+    assert out["missing_ids"] == []
+    empty = await runner.execute(
+        "open_storylet", {"ids": []}, world_id=world_id, turn_num=1
+    )
+    assert empty["ok"] is False
+
+
+async def test_runner_read_rule_skill_ok_and_available_ids(storage, world_id):
+    runner = build_default_runner(storage)
+    out = await runner.execute(
+        "read_rule_skill", {"skill_id": "checks_and_push"},
+        world_id=world_id, turn_num=1,
+    )
+    assert out["ok"] is True
+    assert out["id"] == "checks_and_push"
+    assert out["title"] and out["when"]
+    assert "检定" in out["content"]
+    bad = await runner.execute(
+        "read_rule_skill", {"skill_id": "../checks_and_push"},
+        world_id=world_id, turn_num=1,
+    )
+    assert bad["ok"] is False
+    assert "checks_and_push" in bad["available_ids"]
+    assert len(bad["available_ids"]) == 6
+
+
+def test_search_tools_include_catalog_but_not_targeted_reads():
+    from src.agent.loop import _SEARCH_TOOLS
+
+    assert "list_storylets" in _SEARCH_TOOLS
+    assert "query_archivist" in _SEARCH_TOOLS
+    assert "open_storylet" not in _SEARCH_TOOLS
+    assert "read_rule_skill" not in _SEARCH_TOOLS
+
+
+async def test_tool_loop_storylets_and_rule_skill_closed_loop(
+    storage, world_id, fake_llm
+):
+    _seed_storylet_pool(storage, world_id)
+    runner = build_default_runner(storage)
+    runner.reset_opened_storylets()
+    tools = build_main_agent_schemas()
+
+    def step(messages):
+        tool_count = sum(1 for m in messages if m.get("role") == "tool")
+        if tool_count == 0:
+            return {"text": None, "tool_calls": [
+                {"id": "c1", "name": "list_storylets", "arguments": {"scope": "玛丽家"}},
+            ]}
+        if tool_count == 1:
+            return {"text": None, "tool_calls": [
+                {"id": "c2", "name": "open_storylet", "arguments": {"ids": ["s_window"]}},
+            ]}
+        if tool_count == 2:
+            return {"text": None, "tool_calls": [
+                {"id": "c3", "name": "read_rule_skill",
+                 "arguments": {"skill_id": "checks_and_push"}},
+            ]}
+        return "收敛：已掌握窗后身影与检定规则。"
+
+    fake_llm.set_response("smart", step)
+    result = await run_tool_loop(
+        fake_llm.call, "smart", [{"role": "user", "content": "我张望玛丽家的窗户"}],
+        tools, runner, world_id=world_id, turn_num=1,
+    )
+    assert result.converged is True
+    assert [c["name"] for c in result.tool_calls] == [
+        "list_storylets", "open_storylet", "read_rule_skill",
+    ]
+    assert all(c["output"]["ok"] is True for c in result.tool_calls)
+    assert [c["id"] for c in runner.opened_storylets] == ["s_window"]
+    from src.webui import trace_store as ts
+
+    trace_file = ts._turn_path(ts.TRACE_DIR, world_id, 1)
+    events = [
+        json.loads(line)
+        for line in trace_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    opened_events = [
+        e for e in events if e["event_type"] == "storylets_opened"
+    ]
+    assert opened_events and opened_events[0]["data"]["opened_ids"] == ["s_window"]
 
 
 # ====================================================================

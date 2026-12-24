@@ -13,7 +13,12 @@ from dataclasses import asdict
 
 import pytest
 
-from src.webui.trace_engine import get_trace_bus, make_llm_request_event
+from src.webui.trace_engine import (
+    get_trace_bus,
+    make_llm_request_event,
+    make_storylets_opened_event,
+    make_storylets_routed_event,
+)
 from src.webui.trace_store import TraceStore, get_trace_store
 
 
@@ -217,3 +222,33 @@ async def test_archivist_progress_event_roundtrip(store):
     assert events[0].agent == "archivist"
     assert events[0].data["stage"] == "build"
     assert "检索模组" in events[0].data["message"]
+
+
+def test_storylets_opened_and_routed_events_roundtrip(store):
+    """storylets_opened 正常落盘；历史 storylets_routed 事件仍可只读加载。"""
+    store.append(
+        make_storylets_opened_event(
+            ["s_visit", "s_rumor"], world_id="world_opened", turn_num=2
+        )
+    )
+    store.append(
+        make_storylets_routed_event(
+            ["s_legacy"],
+            scanned_count=4,
+            duration_ms=7,
+            world_id="world_opened",
+            turn_num=2,
+        )
+    )
+    events = store.load_turn("world_opened", 2)
+    assert [e.event_type for e in events] == [
+        "storylets_opened",
+        "storylets_routed",
+    ]
+    opened = events[0]
+    assert opened.agent == "director"
+    assert opened.data["opened_ids"] == ["s_visit", "s_rumor"]
+    routed = events[1]
+    assert routed.data["matched_ids"] == ["s_legacy"]
+    assert routed.data["scanned_count"] == 4
+    assert routed.data["duration_ms"] == 7

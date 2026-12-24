@@ -40,6 +40,7 @@ class TraceEvent:
       narration     — Narrator 演播的玩家可见叙事文本
       archivist_progress — 档案官中间态（建档/核验/快查进行中，供 30~90s 等待可见）
       storylets_routed — 档案官回合前切片轻量路由结果（扫描数 / 命中 id / 耗时）
+      storylets_opened — 主 Agent 本轮自主翻开的 Storylet 卡片 id 列表
       storylets_updated — 档案官切片局部结算或周期维护结果（阶段 / 生效与跳过明细）
     """
     timestamp: str
@@ -349,6 +350,22 @@ def make_storylets_routed_event(
             "duration_ms": int(duration_ms or 0),
         },
         agent="archivist",
+    )
+
+
+def make_storylets_opened_event(
+    opened_ids,
+    world_id: str = "",
+    turn_num: int = 0,
+) -> TraceEvent:
+    """构造切片翻开事件：记录主 Agent 本轮自主 open_storylet 取回的有效卡片 id。"""
+    return TraceEvent(
+        timestamp=_now(),
+        event_type="storylets_opened",
+        world_id=world_id,
+        turn_num=turn_num,
+        data={"opened_ids": list(opened_ids or [])},
+        agent="director",
     )
 
 
