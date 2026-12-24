@@ -28,6 +28,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CARDS = [
     {
         "id": "s_visit",
+        "scope": "事务所",
         "title": "拜访事务所",
         "when": "玩家决定前往事务所调查",
         "content": "事务所门廊的铜牌已经发绿。",
@@ -35,6 +36,7 @@ CARDS = [
     },
     {
         "id": "s_rumor",
+        "scope": "酒馆",
         "title": "街头传闻",
         "when": "玩家在酒馆打听消息",
         "content": "酒保压低声音说起码头失踪案。",
@@ -78,6 +80,50 @@ async def test_api_get_world_includes_storylets(storage, world_id):
     storylets = data["world"]["storylets"]
     assert [s["id"] for s in storylets] == ["s_rumor", "s_visit"]
     assert storylets[0]["repeatable"] is True
+    assert {s["id"]: s["scope"] for s in storylets} == {
+        "s_visit": "事务所",
+        "s_rumor": "酒馆",
+    }
+
+
+async def test_api_worlds_return_scene_state_and_scope(storage, world_id):
+    """世界列表与详情返回 scene_state 三字段与故事切片 scope 分组。"""
+    storage.set_scene_state(
+        world_id,
+        {"time": "夜", "location": "玛丽家", "present": "费莉西蒂"},
+    )
+    storage.seed_storylets(world_id, CARDS, turn_num=0)
+
+    list_data = await _json(await api_list_worlds(_Req(storage)))
+    item = next(w for w in list_data["worlds"] if w["world_id"] == world_id)
+    assert item["scene_state"] == {
+        "time": "夜",
+        "location": "玛丽家",
+        "present": "费莉西蒂",
+    }
+    for legacy_key in (
+        "active_scene_key",
+        "scene_name",
+        "scene_count",
+        "scene_note",
+    ):
+        assert legacy_key not in item
+
+    detail_data = await _json(
+        await api_get_world(_Req(storage, match_info={"id": world_id}))
+    )
+    world = detail_data["world"]
+    assert "scene_notes" not in world
+    assert "active_scene_key" not in world
+    assert world["scene_state"] == {
+        "time": "夜",
+        "location": "玛丽家",
+        "present": "费莉西蒂",
+    }
+    assert {s["id"]: s["scope"] for s in world["storylets"]} == {
+        "s_visit": "事务所",
+        "s_rumor": "酒馆",
+    }
 
 
 async def test_api_list_storylets_filters_by_status(storage, world_id):
@@ -162,8 +208,31 @@ def test_state_inspector_renders_storylets_panel():
         "模组",
         "动态",
         "storylet-content-text",
+        "scene_state",
+        "当前时空",
+        "时间：",
+        "地点：",
+        "在场：",
+        "（待确立）",
+        "storylet-badge scope",
+        "async refresh(",
     ):
         assert token in source, f"state_inspector.js 缺少渲染标记: {token}"
+
+
+def test_webui_wires_live_worlds_refresh():
+    """WebUI 切回 Worlds、SSE 新世界与跑团终端会话变更均联动刷新 Worlds 面板。"""
+    app_src = (PROJECT_ROOT / "webui/js/app.js").read_text(encoding="utf-8")
+    game_src = (PROJECT_ROOT / "webui/js/components/game_client.js").read_text(
+        encoding="utf-8"
+    )
+    for token in (
+        "this.stateInspector.refresh(",
+        "onSessionChange",
+        "_onGameSessionChange",
+    ):
+        assert token in app_src, f"app.js 缺少 Worlds 实时刷新联动: {token}"
+    assert "this.onSessionChange" in game_src
 
 
 def test_trace_viewer_renders_storylets_events():
@@ -171,10 +240,13 @@ def test_trace_viewer_renders_storylets_events():
         encoding="utf-8"
     )
     for token in (
+        "case 'storylets_opened'",
         "case 'storylets_routed'",
         "case 'storylets_updated'",
+        "_renderStoryletsOpened",
         "_renderStoryletsRouted",
         "_renderStoryletsUpdated",
+        "opened_ids",
         "scanned_count",
         "matched_ids",
         "duration_ms",
@@ -190,8 +262,11 @@ def test_storylets_styles_present():
     for token in (
         ".storylet-card",
         ".storylet-badge",
+        ".storylet-badge.scope",
         ".storylet-when",
         ".storylet-content-text",
+        ".inspector-scene-state",
+        ".chain-node.storylets-opened",
         ".chain-node.storylets-routed",
         ".chain-node.storylets-updated",
     ):
@@ -284,3 +359,48 @@ async def test_eval_harness_rollback_detects_storylet_residual(
     )
     assert ok is False
     assert any("Storylet" in detail for detail in details)
+
+
+async def test_eval_harness_rollback_detects_scene_state_residual(
+    storage, world_id, monkeypatch
+):
+    """回档后当前时空 scene_state 未复原时必须判失败。"""
+    storage.set_scene_state(
+        world_id,
+        {"time": "晨", "location": "事务所", "present": "费莉西蒂"},
+    )
+    before_scene_state = storage.get_scene_state(world_id)
+    storage.commit_turn(
+        world_id,
+        1,
+        context_data={
+            "user": "调查员离开事务所",
+            "scene_state": {"location": "玛丽家"},
+        },
+    )
+    original_undo_from = storage.undo_from
+
+    def _residual_undo(world, turn_num):
+        result = original_undo_from(world, turn_num)
+        if world == world_id:
+            # 状态：回档后故意残留当前时空差异，验证硬不变量能捕获
+            storage.set_scene_state(world, {"location": "残留现场"})
+        return result
+
+    monkeypatch.setattr(storage, "undo_from", _residual_undo)
+    scenario = GoldenScenario(
+        name="scene_state_rollback_residual",
+        description="回档后 scene_state 残留差异必须判失败",
+        action="调查员离开事务所",
+    )
+    ok, details = await _run_rollback_and_check(
+        scenario,
+        storage,
+        None,
+        world_id,
+        1,
+        {},
+        before_scene_state=before_scene_state,
+    )
+    assert ok is False
+    assert any("scene_state" in detail for detail in details)

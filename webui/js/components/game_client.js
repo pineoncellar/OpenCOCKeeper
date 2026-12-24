@@ -14,7 +14,9 @@ class GameClient {
         this.ws = null;
         this.entities = [];      // 当前世界角色快照
         this.worldId = null;
+        this._bannerWorldId = null;
         this.statusEl = null;
+        this.onSessionChange = null;
     }
 
     init() {
@@ -143,7 +145,7 @@ class GameClient {
     _onFrame(frame) {
         switch (frame.type) {
             case 'narrative':
-                this._appendNarration(frame.text);
+                this._appendNarration(frame.text, frame.world_id || this.worldId);
                 break;
             case 'system_message':
                 this._appendSystem(frame.text, frame.level || 'info');
@@ -174,23 +176,27 @@ class GameClient {
         if (!data) return;
         this.worldId = data.world_id || null;
         if (Array.isArray(data.entities)) this.entities = data.entities;
-        if (data.world_id) {
+        if (!data.world_id) {
+            this._bannerWorldId = null;
+            this.bannerEl.innerHTML = '<span class="game-banner-placeholder">尚未开始跑团</span>';
+        } else if (this._bannerWorldId !== data.world_id) {
             this.bannerEl.innerHTML = `<span class="game-banner-module">${this._esc(data.module_name || data.world_id)}</span>`;
         }
         this._renderPanel();
+        if (this.onSessionChange) this.onSessionChange(data);
     }
 
     // ====================================================================
     // 消息渲染
     // ====================================================================
 
-    _appendNarration(text) {
+    _appendNarration(text, worldId) {
         if (!text) return;
         const block = document.createElement('div');
         block.className = 'game-msg narrative';
         block.innerHTML = this._renderRichNarration(text);
         this.logEl.appendChild(block);
-        this._maybeSceneBanner(text);
+        this._maybeSceneBanner(text, worldId);
         this._scrollBottom();
         // 状态：叙事完成——页面在后台时触发提醒（标题闪烁 + 提示音）
         TurnNotifier.notify();
@@ -238,10 +244,11 @@ class GameClient {
         this._scrollBottom();
     }
 
-    _maybeSceneBanner(text) {
+    _maybeSceneBanner(text, worldId) {
         // 状态：抓首行 [地点-区域-时间/天气] 报幕渲染到顶部横幅
         const m = text.match(/^\s*\[([^\]]+)\]/);
         if (m) {
+            this._bannerWorldId = worldId || this.worldId;
             this.bannerEl.innerHTML = `<span class="game-banner-scene">${this._esc(m[1])}</span>`;
         }
     }

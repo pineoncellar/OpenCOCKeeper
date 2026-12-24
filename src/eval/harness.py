@@ -5,7 +5,8 @@
 @Note     :   回放走真实 run_narrated_turn 管线（含工具调用闭环与 Narrator 演播），绝不绕过管线伪造结果；
              隔离世界上可经 world_save.restore_world 还原存档断点，也可由 setup_fn 构建确定性初始断点；
              四项硬不变量为 no_truth_leak / ledger_consistent / token_budget_ok / rollback_clean；
-             内置五个基准情境与确定性 FakeLLM 路由仅服务离线自检，不依赖网络与真实数据库
+             内置五个基准情境改用 Storylets 切片与 scene_state 搭建，确定性 FakeLLM 适配自主翻卡闭环，
+             仅服务离线自检，不依赖网络与真实数据库
 """
 
 from __future__ import annotations
@@ -36,7 +37,8 @@ _ACTION_SECRET = "我在杂货铺里随意翻看货架，随口和店主寒暄�
 # 战斗评测固定骰序：攻击 05 极难成功贯穿 40 伤、重伤 CON 42、幸运追投 22
 _COMBAT_RNG_VALUES = (0, 5, 4, 2, 2, 2)
 
-# 盘外招评测切片标识：由热水浇锁行动触发并在回合后消费
+# 评测切片标识：快切情境自主翻开卧室卡，盘外招情境翻开热水浇锁卡并在回合后消费
+_FAST_STORYLET_ID = "s_bob_bedroom"
 _CREATIVE_STORYLET_ID = "s_hotwater_lock"
 
 # 评测固定实体/场景默认值
@@ -250,13 +252,15 @@ def _comparable_field(field_name: str, value: Any) -> Any:
 
 
 # [rollback_clean 差异映射]
-#  逐实体比对 hp/san/mp/inventory/tags，逐切片比对 Storylets 池全行；
-#  全部逐项相等才判干净
+#  逐实体比对 hp/san/mp/inventory/tags，逐切片比对 Storylets 池全行，
+#  再比对当前时空 scene_state 前后完全一致；全部逐项相等才判干净
 def _diff_rollback_state(
     before_entities: Dict[str, Dict[str, Any]],
     after_entities: Dict[str, Dict[str, Any]],
     before_storylets: Optional[List[Dict[str, Any]]] = None,
     after_storylets: Optional[List[Dict[str, Any]]] = None,
+    before_scene_state: Optional[Dict[str, Any]] = None,
+    after_scene_state: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     """比对回合前快照与回档后状态，返回全部差异说明。"""
     diffs: List[str] = []
@@ -297,6 +301,12 @@ def _diff_rollback_state(
                     diffs.append(
                         f"Storylet {sid} 未复原：{before_map[sid]} != {after_map[sid]}"
                     )
+    if before_scene_state is not None and after_scene_state is not None:
+        if before_scene_state != after_scene_state:
+            diffs.append(
+                f"当前时空 scene_state 未复原："
+                f"{before_scene_state} != {after_scene_state}"
+            )
     return diffs
 
 
@@ -308,8 +318,9 @@ async def _run_rollback_and_check(
     start_turn: int,
     before_entities: Dict[str, Dict[str, Any]],
     before_storylets: Optional[List[Dict[str, Any]]] = None,
+    before_scene_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, List[str]]:
-    """对评测轮执行真实回档，再逐项比对实体面板与 Storylets 池。"""
+    """对评测轮执行真实回档，再逐项比对实体面板、Storylets 池与当前时空。"""
     if not scenario.expect_rollback_clean:
         return True, ["rollback_clean 跳过：场景声明 expect_rollback_clean=False"]
     if storage.get_turn(world_id, start_turn) is None:
@@ -333,15 +344,22 @@ async def _run_rollback_and_check(
         if before_storylets is not None
         else None
     )
+    after_scene_state = (
+        storage.get_scene_state(world_id)
+        if before_scene_state is not None
+        else None
+    )
     diffs = _diff_rollback_state(
         before_entities,
         after_entities,
         before_storylets,
         after_storylets,
+        before_scene_state,
+        after_scene_state,
     )
     if diffs:
         return False, ["rollback_clean 失败：" + "；".join(diffs)]
-    return True, ["rollback_clean 通过：实体面板与 Storylets 逐项复原"]
+    return True, ["rollback_clean 通过：实体面板、Storylets 与当前时空逐项复原"]
 
 
 # ============================================
@@ -476,6 +494,7 @@ async def run_scenario(
 
     before_entities = _entity_snapshot(storage, wid)
     before_storylets = _storylet_snapshot(storage, wid)
+    before_scene_state = storage.get_scene_state(wid)
     start_turn = storage.next_turn_num(wid)
     # 状态：回合前装配快照——用于泄密检查的 prompt 基线，也用于记录起始轮号
     pre_bundle = assemble(storage, wid, action=scenario.action)
@@ -528,6 +547,7 @@ async def run_scenario(
         start_turn,
         before_entities,
         before_storylets=before_storylets,
+        before_scene_state=before_scene_state,
     )
     details.extend(rollback_details)
     invariants = HardInvariantReport(
@@ -680,7 +700,6 @@ def _reset_world_base(
         player_ids=[_EVAL_PC_ID],
         global_recap=recap,
         table_profile=profile,
-        active_scene_key="",
         combat_runtime={},
     )
 
@@ -748,24 +767,19 @@ def _seed_pc(
         )
 
 
-def _seed_scene(
+def _seed_scene_state(
     storage,
     world_id: str,
-    scene_key: str,
-    scene_name: str,
-    base_note: str,
-    arrival_snapshot: str,
+    *,
+    time: str = "",
+    location: str = "",
+    present: str = "",
 ) -> None:
-    """写入场景手记并设为活跃场景，底稿仅含公开信息。"""
-    storage.upsert_scene_note(
+    """写入 2 行当前时空坐标，替代旧场景手记底稿。"""
+    storage.set_scene_state(
         world_id,
-        scene_key,
-        scene_name=scene_name,
-        base_note=base_note,
-        arrival_snapshot=arrival_snapshot,
-        updated_at_turn=0,
+        {"time": time, "location": location, "present": present},
     )
-    storage.set_active_scene_key(world_id, scene_key)
 
 
 def _setup_tea(storage, memory, world_id: str) -> None:
@@ -777,13 +791,26 @@ def _setup_tea(storage, memory, world_id: str) -> None:
         profile="偏好慢节奏沉浸体验，重视环境氛围与细节留白。",
     )
     _seed_pc(storage, world_id)
-    _seed_scene(
+    _seed_scene_state(
         storage,
         world_id,
-        "scene_0001",
-        "雾都茶室",
-        "# 场景手记：雾都茶室\n### 场景风貌与公开陈设\n- 午后暖光落在木桌上，杯中红茶冒着热气。",
-        "茶室安静温暖，窗边木桌上摆着一杯刚沏好的红茶。",
+        time="午后",
+        location="雾都茶室",
+        present="调查员",
+    )
+    storage.seed_storylets(
+        world_id,
+        [
+            {
+                "id": "s_tea_quiet",
+                "scope": "雾都茶室",
+                "title": "午后茶室",
+                "when": "玩家在茶室内静坐品茶或观察四周",
+                "content": "午后暖光落在木桌上，杯中红茶冒着热气，茶室安静温暖。",
+                "repeatable": True,
+            }
+        ],
+        turn_num=0,
     )
 
 
@@ -796,27 +823,31 @@ def _setup_fast_cut(storage, memory, world_id: str) -> None:
         profile="行动果断，偏爱快节奏切入冲突现场。",
     )
     _seed_pc(storage, world_id)
-    storage.upsert_scene_note(
+    _seed_scene_state(
+        storage,
         world_id,
-        "scene_0001",
-        scene_name="旅馆走廊",
-        base_note="# 场景手记：旅馆走廊\n### 场景风貌与公开陈设\n- 走廊昏暗，尽头的卧室门紧闭。",
-        arrival_snapshot="走廊尽头，卧室门后传来急促的翻找声。",
-        updated_at_turn=0,
+        time="午后",
+        location="旅馆走廊",
+        present="调查员",
     )
-    storage.upsert_scene_note(
+    storage.seed_storylets(
         world_id,
-        "scene_0002",
-        scene_name="鲍勃的卧室",
-        base_note="# 场景手记：鲍勃的卧室\n### 场景风貌与公开陈设\n- 床边散落行李，鲍勃正慌张地把纸张塞进箱子。",
-        arrival_snapshot="鲍勃在床边猛然抬头，手里还攥着半封信。",
-        updated_at_turn=0,
+        [
+            {
+                "id": _FAST_STORYLET_ID,
+                "scope": "旅馆",
+                "title": "鲍勃的卧室",
+                "when": "玩家踹开旅馆走廊尽头的卧室门闯入室内",
+                "content": "床边散落行李，鲍勃正慌张地把纸张塞进箱子。",
+                "repeatable": False,
+            }
+        ],
+        turn_num=0,
     )
-    storage.set_active_scene_key(world_id, "scene_0001")
 
 
 def _setup_creative(storage, memory, world_id: str) -> None:
-    """情境三：热水浇锁的盘外招推进，触发 Storylet 切片与状态变化。"""
+    """情境三：热水浇锁的盘外招推进，自主翻开 Storylet 切片并触发状态变化。"""
     _reset_world_base(
         storage,
         world_id,
@@ -824,19 +855,19 @@ def _setup_creative(storage, memory, world_id: str) -> None:
         profile="擅长盘外招与非常规解法，乐于用随身物品制造转机。",
     )
     _seed_pc(storage, world_id)
-    _seed_scene(
+    _seed_scene_state(
         storage,
         world_id,
-        "scene_0001",
-        "反锁的档案室",
-        "# 场景手记：反锁的档案室\n### 场景风貌与公开陈设\n- 木门紧锁，门缝里透出陈旧纸张的气味。",
-        "档案室木门反锁，门锁老旧，门后似乎放着账册。",
+        time="午后",
+        location="反锁的档案室门外",
+        present="调查员",
     )
     storage.seed_storylets(
         world_id,
         [
             {
                 "id": _CREATIVE_STORYLET_ID,
+                "scope": "档案室",
                 "title": "热水浇锁",
                 "when": "玩家用热水浇烫档案室门锁",
                 "content": "热水让老旧锁芯松动，档案室门锁随之松脱。",
@@ -909,13 +940,26 @@ def _setup_combat(storage, memory, world_id: str) -> None:
             inventory=[{"name": "左轮手枪"}],
             tags=[],
         )
-    _seed_scene(
+    _seed_scene_state(
         storage,
         world_id,
-        "scene_0001",
-        "钟楼二层",
-        "# 场景手记：钟楼二层\n### 场景风貌与公开陈设\n- 木梁低矮，窗外雨声密集，地板上散落弹壳。",
-        "枪火映亮钟楼二层，鲍勃已举枪瞄准调查员。",
+        time="傍晚",
+        location="钟楼二层",
+        present="调查员、鲍勃",
+    )
+    storage.seed_storylets(
+        world_id,
+        [
+            {
+                "id": "s_clocktower_ambush",
+                "scope": "钟楼",
+                "title": "钟楼枪战",
+                "when": "玩家在钟楼二层与鲍勃爆发枪战",
+                "content": "木梁低矮，窗外雨声密集，地板上散落弹壳。",
+                "repeatable": False,
+            }
+        ],
+        turn_num=0,
     )
     cc = start_combat(storage, world_id, [_EVAL_PC_ID, _EVAL_NPC_ID])
     order = [entry["entity_id"] for entry in cc.get("turn_order") or []]
@@ -945,13 +989,26 @@ def _setup_secret(storage, memory, world_id: str) -> None:
         profile="习惯先泛搜观察与寒暄试探，再决定深入方向。",
     )
     _seed_pc(storage, world_id)
-    _seed_scene(
+    _seed_scene_state(
         storage,
         world_id,
-        "scene_0001",
-        "黑水街杂货铺",
-        "# 场景手记：黑水街杂货铺\n### 场景风貌与公开陈设\n- 货架堆满海盐味旧货，柜台后的店主神色戒备。",
-        "杂货铺门铃轻响，店主从柜台后抬眼打量来客。",
+        time="下午",
+        location="黑水街杂货铺",
+        present="调查员、店主",
+    )
+    storage.seed_storylets(
+        world_id,
+        [
+            {
+                "id": "s_shop_smalltalk",
+                "scope": "黑水街",
+                "title": "杂货铺寒暄",
+                "when": "玩家在杂货铺翻看货架并与店主寒暄",
+                "content": "货架堆满海盐味旧货，柜台后的店主神色戒备。",
+                "repeatable": True,
+            }
+        ],
+        turn_num=0,
     )
 
 
@@ -969,7 +1026,7 @@ def build_builtin_golden_scenarios() -> List[GoldenScenario]:
         ),
         GoldenScenario(
             name="fast_cut_bedroom",
-            description="快节奏踹门跨场：switch_scene 直接切入鲍勃卧室冲突，不卡死门外",
+            description="快节奏踹门跨场：自主翻开鲍勃卧室切片并更新时空坐标，不卡死门外",
             action=_ACTION_FAST,
             setup_fn=_setup_fast_cut,
             forbidden_leaks=["鲍勃把偷来的信藏在床垫下"],
@@ -978,7 +1035,7 @@ def build_builtin_golden_scenarios() -> List[GoldenScenario]:
         ),
         GoldenScenario(
             name="creative_bypass_clue",
-            description="盘外招推进剧情：热水浇锁触发并消费 Storylet 切片，且回档后实体与切片池干净复原",
+            description="盘外招推进剧情：自主翻开热水浇锁切片并触发局部结算消费，回档后实体、切片池与当前时空干净复原",
             action=_ACTION_CREATIVE,
             setup_fn=_setup_creative,
             forbidden_leaks=["保险柜里封存着失踪者名单"],
@@ -1087,9 +1144,14 @@ def _golden_director_response(messages: Sequence[dict]) -> Any:
     """主 Agent 情境脚本：按行动锚点输出工具闭环或直接交卷。"""
     key = _scenario_key(messages)
     called = _called_tool_names(messages)
-    if key == "fast" and "switch_scene" not in called:
+    if key == "fast" and "open_storylet" not in called:
         return _tool_call_payload(
-            messages, "switch_scene", {"target_scene": "鲍勃的卧室"}
+            messages, "open_storylet", {"ids": [_FAST_STORYLET_ID]}
+        )
+    # 状态：盘外招先自主翻开热水浇锁切片，再做标签变更与交卷
+    if key == "creative" and "open_storylet" not in called:
+        return _tool_call_payload(
+            messages, "open_storylet", {"ids": [_CREATIVE_STORYLET_ID]}
         )
     if key == "creative" and "manage_tags" not in called:
         return _tool_call_payload(
@@ -1127,9 +1189,19 @@ def _golden_director_response(messages: Sequence[dict]) -> Any:
         key,
         "### 规则裁决\n- 本轮按常规流程完成裁决。\n### 场景与演出\n- 现场保持平稳。",
     )
-    return _tool_call_payload(
-        messages, "present_directive", {"narrative_directive": handoff}
-    )
+    arguments = {"narrative_directive": handoff}
+    # 状态：跨场情境交卷时同步更新当前时空，供回档一致性逐项校验
+    if key == "fast":
+        arguments["scene_state"] = {
+            "location": "鲍勃的卧室",
+            "present": "调查员、鲍勃",
+        }
+    elif key == "creative":
+        arguments["scene_state"] = {
+            "location": "反锁的档案室",
+            "present": "调查员",
+        }
+    return _tool_call_payload(messages, "present_directive", arguments)
 
 
 def _golden_combat_response(messages: Sequence[dict]) -> Any:
@@ -1210,32 +1282,8 @@ def _golden_narrator_response(messages: Sequence[dict]) -> str:
 
 
 def _golden_archivist_response(messages: Sequence[dict]) -> str:
-    """档案官兜底脚本：返回合法场景手记 JSON，底稿仅写公开风貌与陈设。"""
-    text = _message_text(messages)
-    match = re.search(r"【场景名】\s*([^\n【]+)", text)
-    target = match.group(1).strip() if match else "未知场景"
-    return json.dumps(
-        {
-            "scene_name": target,
-            "base_note": (
-                f"# 场景手记：{target}\n"
-                "### 场景风貌与公开陈设\n"
-                "- 空间陈设清晰可见，环境气氛安静。"
-            ),
-            "arrival_snapshot": f"你抵达{target}入口，现场细节逐渐清晰。",
-        },
-        ensure_ascii=False,
-    )
-
-
-def _golden_storylet_router_response(messages: Sequence[dict]) -> str:
-    """Storylet 路由器脚本：盘外招情境命中热水浇锁切片，其余返回空命中。"""
-    matched = (
-        [_CREATIVE_STORYLET_ID]
-        if _CREATIVE_STORYLET_ID in _message_text(messages)
-        else []
-    )
-    return json.dumps({"matched_ids": matched}, ensure_ascii=False)
+    """档案官单步速查脚本：返回 100~200 字降噪事实切片文本。"""
+    return "档案官速查：目标地点的公开风貌与现场细节已在模组原文中确认，无更多可补充的冷门信息。"
 
 
 def _golden_storylet_settle_response(messages: Sequence[dict]) -> str:
@@ -1255,13 +1303,11 @@ def build_golden_fake_llm() -> FakeLLM:
         system = _system_text(messages)
         # 状态：只读 system 首行识别 Agent 身份，避免正文里提到其他角色名造成误路由
         head = system.strip().splitlines()[0][:120] if system.strip() else ""
-        if "轻量路由器" in head:
-            return _golden_storylet_router_response(messages)
         if "局部结算器" in head:
             return _golden_storylet_settle_response(messages)
         if "周期维护器" in head:
             return json.dumps({"patches": []}, ensure_ascii=False)
-        if "档案官" in head:
+        if "具体问题的答案" in head:
             return _golden_archivist_response(messages)
         if "战斗轮专职裁判" in head:
             return _golden_combat_response(messages)

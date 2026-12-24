@@ -11,10 +11,12 @@ class StateInspector {
         this.worldsEl = null;
         this.detailEl = null;
         this.statusEl = null;
+        this.worlds = [];
         this.currentWorld = null;
         this.storylets = [];
         this.storyletFilter = 'all';
         this.storyletCounts = { active: 0, consumed: 0, retired: 0 };
+        this._refreshSeq = 0;
     }
 
     init() {
@@ -98,7 +100,23 @@ class StateInspector {
         this.worldsEl.appendChild(list);
     }
 
-    async _selectWorld(worldId) {
+    async refresh({ reloadDetail = true } = {}) {
+        // 状态：并发刷新只保留最后一次结果，避免慢响应覆盖新世界列表
+        const seq = ++this._refreshSeq;
+        await this._loadWorlds();
+        if (seq !== this._refreshSeq || !this.currentWorld) return;
+        const exists = this.worlds.some(w => w.world_id === this.currentWorld);
+        if (!exists) {
+            this.currentWorld = null;
+            this.detailEl.innerHTML = '<p class="placeholder">选择一个世界查看详情</p>';
+            return;
+        }
+        if (reloadDetail) {
+            await this._selectWorld(this.currentWorld, { keepFilter: true });
+        }
+    }
+
+    async _selectWorld(worldId, { keepFilter = false } = {}) {
         this.currentWorld = worldId;
         this._renderWorlds();
         this._setStatus(`加载世界 ${worldId}...`);
@@ -114,9 +132,13 @@ class StateInspector {
             this.worldDetail = world.world;
             this.entities = entities.entities || [];
             this.turns = turns.turns || [];
-            this.storylets = storylets.storylets || [];
-            this.storyletFilter = 'all';
+            const allStorylets = storylets.storylets || [];
+            if (!keepFilter) this.storyletFilter = 'all';
+            this.storylets = allStorylets;
             this._recomputeStoryletCounts();
+            if (keepFilter && this.storyletFilter !== 'all') {
+                this.storylets = allStorylets.filter(s => s.status === this.storyletFilter);
+            }
             this.memories = [];
             this._renderDetail();
             this._setStatus(`世界 ${worldId} 已加载`);
@@ -169,6 +191,7 @@ class StateInspector {
                     <div class="inspector-ov-item"><label>轮次数</label><span>${this.turns.length}</span></div>
                     <div class="inspector-ov-item"><label>记忆条数</label><span id="inspector-memory-count">加载中...</span></div>
                 </div>
+                ${this._renderSceneState(w)}
                 <div class="inspector-recap"><label>前情提要</label><p>${this._esc(recapShort)}</p></div>
             </div>
             ${this._renderStorylets()}
@@ -181,6 +204,22 @@ class StateInspector {
         this._bindMemorySearch();
         this._bindRollbacks();
         this._bindStoryletFilters();
+    }
+
+    _renderSceneState(world) {
+        // 状态：2 行【当前时空】替代旧场景手记，三字段全空显示待确立
+        const state = (world && world.scene_state) || {};
+        const time = String(state.time || '').trim();
+        const location = String(state.location || '').trim();
+        const present = String(state.present || '').trim();
+        const line = (time || location || present)
+            ? `时间：${time || '未定'}｜地点：${location || '未定'}｜在场：${present || '未定'}`
+            : '（待确立）';
+        return `
+            <div class="inspector-scene-state">
+                <label>当前时空</label>
+                <p>${this._esc(line)}</p>
+            </div>`;
     }
 
     _recomputeStoryletCounts() {
@@ -223,10 +262,12 @@ class StateInspector {
         const status = s.status || 'active';
         const source = s.source === 'dynamic' ? '动态' : '模组';
         const trigger = s.repeatable ? '可重复' : '一次性';
+        const scope = s.scope || '全局';
         const content = s.content || '';
         return `
             <div class="storylet-card status-${this._esc(status)}">
                 <div class="storylet-card-head">
+                    <span class="storylet-badge scope">${this._esc(scope)}</span>
                     <span class="storylet-title">${this._esc(s.title || '(无标题)')}</span>
                     <span class="storylet-id">${this._esc(s.id || '')}</span>
                     <span class="storylet-badge status-${this._esc(status)}">${this._esc(status)}</span>

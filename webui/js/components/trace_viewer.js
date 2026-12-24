@@ -359,8 +359,12 @@ class TraceViewer {
                     // 状态：档案官中间态（建档/核验/快查进行中）——让 30~90s 等待可见
                     this._renderArchivistProgress(event);
                     break;
+                case 'storylets_opened':
+                    // 状态：主 Agent 本轮自主翻开的切片 id 列表
+                    this._renderStoryletsOpened(event);
+                    break;
                 case 'storylets_routed':
-                    // 状态：切片路由结果（扫描张数 / 命中 id / 耗时）
+                    // 状态：历史 trace 只读兼容（旧回合前路由事件）
                     this._renderStoryletsRouted(event);
                     break;
                 case 'storylets_updated':
@@ -528,6 +532,17 @@ class TraceViewer {
         const node = document.createElement('div');
         node.className = 'chain-node archivist';
         node.textContent = `档案官[${data.stage || '?'}] — ${data.message || ''}`;
+        this.chainEl.appendChild(node);
+        this.chainNodes.push(node);
+    }
+
+    _renderStoryletsOpened(event) {
+        const data = event.data || {};
+        const opened = Array.isArray(data.opened_ids) ? data.opened_ids : [];
+        const openedText = opened.length ? opened.join(', ') : '未翻开卡片';
+        const node = document.createElement('div');
+        node.className = 'chain-node storylets-opened';
+        node.textContent = `切片翻开 — [${openedText}]`;
         this.chainEl.appendChild(node);
         this.chainNodes.push(node);
     }

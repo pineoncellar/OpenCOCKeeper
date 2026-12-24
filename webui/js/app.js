@@ -26,6 +26,7 @@ const App = {
         this._worldFilter = document.getElementById('world-filter');
         this._knownWorlds = new Set();   // 已见过的 world_id 集合（填充下拉框）
         this._currentWorldFilter = '';   // 当前筛选的 world_id（'' = 全部）
+        this._activeTab = 'trace';       // 当前激活的顶部 Tab
 
         this._initTabs();
         this._initWorldFilter();
@@ -60,17 +61,22 @@ const App = {
 
             // 状态：切换面板可见性
             const tab = btn.dataset.tab;
+            this._activeTab = tab;
             document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
             const panel = document.getElementById('panel-' + tab);
             if (panel) panel.classList.add('active');
 
-            // 状态：Worlds 面板首次打开时懒初始化数据剖析器
-            if (tab === 'worlds' && !this._inspectorInited) {
-                this._inspectorInited = true;
-                const container = document.getElementById('state-inspector-container');
-                if (container) {
-                    this.stateInspector = new StateInspector(container);
-                    this.stateInspector.init();
+            // 状态：Worlds 面板首次打开懒初始化，后续切回自动刷新世界列表与详情
+            if (tab === 'worlds') {
+                if (!this._inspectorInited) {
+                    this._inspectorInited = true;
+                    const container = document.getElementById('state-inspector-container');
+                    if (container) {
+                        this.stateInspector = new StateInspector(container);
+                        this.stateInspector.init();
+                    }
+                } else if (this.stateInspector) {
+                    this.stateInspector.refresh();
                 }
             }
 
@@ -90,12 +96,13 @@ const App = {
                 this._initConfigSubnav();
             }
 
-            // 状态：Game 面板首次打开时懒初始化跑团终端
+            // 状态：Game 面板首次打开时懒初始化跑团终端，并联动 Worlds 实时刷新
             if (tab === 'game' && !this._gameInited) {
                 this._gameInited = true;
                 const container = document.getElementById('game-client-container');
                 if (container) {
                     this.gameClient = new GameClient(container);
+                    this.gameClient.onSessionChange = (data) => this._onGameSessionChange(data);
                     this.gameClient.init();
                 }
             }
@@ -142,13 +149,16 @@ const App = {
         });
     },
 
-    _trackWorld(worldId) {
+    _trackWorld(worldId, { refreshInspector = true } = {}) {
         // 状态：把新出现的 world_id 加入下拉框选项并刷新左侧世界列表（排除空 world）
         if (!worldId) return;
         if (!this._knownWorlds.has(worldId)) {
             this._knownWorlds.add(worldId);
-            // 状态：SSE 出现新世界 → 刷新世界列表（REST 为主，增量补新）
+            // 状态：SSE 出现新世界 → 同步刷新 Trace 与 Worlds 两处世界列表（兼容 CLI 开团）
             this.traceViewer.loadWorlds();
+            if (refreshInspector && this.stateInspector) {
+                this.stateInspector.refresh({ reloadDetail: this._activeTab === 'worlds' });
+            }
         }
         if (!this._worldFilter) return;
         const exists = Array.from(this._worldFilter.options).some(o => o.value === worldId);
@@ -157,6 +167,16 @@ const App = {
         opt.value = worldId;
         opt.textContent = `世界: ${worldId}`;
         this._worldFilter.appendChild(opt);
+    },
+
+    _onGameSessionChange(data) {
+        // 状态：跑团终端 /world start|load|delete|archive 后联动刷新 Worlds 面板
+        if (data && data.world_id) {
+            this._trackWorld(data.world_id, { refreshInspector: false });
+        }
+        if (this.stateInspector) {
+            this.stateInspector.refresh({ reloadDetail: this._activeTab === 'worlds' });
+        }
     },
 
     // ====================================================================
@@ -180,9 +200,16 @@ const App = {
     },
 
     _onTraceEvent(event) {
-        // 状态：记录世界并转发给 TraceViewer
+        // 状态：记录世界并转发给 TraceViewer；Worlds 面板可见时同步落库后的状态变化
         this._trackWorld(event.world_id || '');
         this.traceViewer.pushEvent(event);
+        if (
+            this.stateInspector
+            && this._activeTab === 'worlds'
+            && (event.event_type === 'narration' || event.event_type === 'storylets_updated')
+        ) {
+            this.stateInspector.refresh({ reloadDetail: true });
+        }
     },
 
     _onConnStatus(status) {

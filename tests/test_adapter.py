@@ -648,3 +648,32 @@ async def test_card_import_bad_source(storage, tmp_path, monkeypatch, fake_llm):
     )
     assert out.data["level"] == "error"
     assert "角色卡导入失败" in out.text
+
+
+async def test_web_adapter_pushes_session_refresh_after_world_start_and_delete(
+    storage, fake_llm
+):
+    """WebAdapter 在 /world start 两步收尾与 /world delete 后均推送 session_info 刷新帧。"""
+    sent = []
+
+    class _FakeWS:
+        closed = False
+
+        async def send_json(self, payload):
+            sent.append(payload)
+
+    adapter = WebAdapter(storage=storage, llm=fake_llm.call, ws=_FakeWS())
+    await adapter.handle_inbound({"type": "system_cmd", "text": "/world start ws_live"})
+    await adapter.handle_inbound({"type": "player_input", "text": TEST_MODULE_NAME})
+    sent.clear()
+    await adapter.handle_inbound({"type": "player_input", "text": "跳过"})
+
+    session_frames = [f for f in sent if f.get("type") == "session_info"]
+    assert len(session_frames) == 1
+    assert session_frames[0]["data"]["world_id"] == "ws_live"
+
+    sent.clear()
+    await adapter.handle_inbound({"type": "system_cmd", "text": "/world delete ws_live"})
+    session_frames = [f for f in sent if f.get("type") == "session_info"]
+    assert len(session_frames) == 1
+    assert session_frames[0]["data"]["world_id"] is None

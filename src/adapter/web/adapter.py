@@ -138,10 +138,20 @@ class WebAdapter(AbstractAdapter):
             await self._send_system("连接关闭", level="info")
             self._quit = True
             return None
+        prev_world = self._world_id
         out = await self.handle(msg)
         await self.send(out)
-        # 状态：系统命令后推送会话刷新帧，保证角色面板同步
-        if msg.type == MessageType.SYSTEM_CMD and self._world_id:
+        # 状态：系统命令、/world 系列变更或会话世界指针变化（含 /world start 两步交互收尾）
+        # 后推送会话刷新帧，使前端角色面板与 Worlds 面板即时同步
+        is_world_cmd = (
+            msg.type == MessageType.SYSTEM_CMD
+            and msg.text.strip().lower().startswith("/world")
+        )
+        if (
+            (msg.type == MessageType.SYSTEM_CMD and self._world_id)
+            or self._world_id != prev_world
+            or is_world_cmd
+        ):
             await self._send_session_refresh()
         return out
 

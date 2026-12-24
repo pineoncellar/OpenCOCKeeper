@@ -90,22 +90,19 @@ async def test_builtin_golden_scenarios_all_pass(storage):
         if scenario.name == "tea_immersion_blank":
             assert result.tool_calls == []
         if scenario.name == "fast_cut_bedroom":
-            assert "switch_scene" in result.tool_calls
+            assert "open_storylet" in result.tool_calls
         if scenario.name == "creative_bypass_clue":
+            assert "open_storylet" in result.tool_calls
             assert "manage_tags" in result.tool_calls
             card = storage.get_storylet(world_id, "s_hotwater_lock")
             assert card is not None and card["status"] == "active"
+            assert card["scope"] == "档案室"
             pc = storage.get_entity(world_id, "pc_01")
             assert "门锁松脱" not in pc["tags"]
-            note = storage.get_scene_note(world_id, "scene_0001")
-            assert note is not None
-            assert set(note) == {
-                "world_id",
-                "scene_key",
-                "scene_name",
-                "base_note",
-                "arrival_snapshot",
-                "updated_at_turn",
+            assert storage.get_scene_state(world_id) == {
+                "time": "午后",
+                "location": "反锁的档案室门外",
+                "present": "调查员",
             }
         if scenario.name == "combat_lethal_conversion":
             assert "combat_resolve" in result.tool_calls
@@ -136,11 +133,13 @@ async def test_creative_scenario_consumes_storylet_and_changes_state_before_roll
         world_id=world_id,
     )
     assert result.invariants.passed is True, result.invariants.details
+    assert "open_storylet" in result.tool_calls
     assert "manage_tags" in result.tool_calls
     card = storage.get_storylet(world_id, "s_hotwater_lock")
     assert card is not None and card["status"] == "consumed"
     pc = storage.get_entity(world_id, "pc_01")
     assert "门锁松脱" in pc["tags"]
+    assert storage.get_scene_state(world_id)["location"] == "反锁的档案室"
 
 
 async def test_combat_conversion_keeps_pc_alive_before_rollback(storage):
@@ -297,7 +296,11 @@ async def test_save_name_scenario_restores_and_replays(storage, tmp_path, monkey
     assert result.invariants.passed is True, result.invariants.details
     assert storage.get_world(target_id) is not None
     assert storage.get_entity(target_id, "pc_01") is not None
-    assert storage.get_active_scene_key(target_id) == "scene_0001"
+    assert storage.get_scene_state(target_id) == {
+        "time": "午后",
+        "location": "雾都茶室",
+        "present": "调查员",
+    }
     assert result.tool_calls == []
 
 
@@ -464,6 +467,35 @@ async def test_rollback_residual_difference_fails_hard_invariant(storage, monkey
     assert result.invariants.rollback_clean is False
     assert result.invariants.passed is False
     assert any("rollback_clean" in detail for detail in result.invariants.details)
+
+
+async def test_rollback_scene_state_residual_fails_hard_invariant(storage, monkeypatch):
+    """回档后 scene_state 未复原时，rollback_clean 与 passed 必须判失败。"""
+    scenario = _scenario_by_name("creative_bypass_clue")
+    world_id = "world_900_eval_rollback_scene_state"
+    original_undo_from = storage.undo_from
+
+    def _residual_undo(world, turn_num):
+        result = original_undo_from(world, turn_num)
+        if world == world_id:
+            # 状态：回档后故意注入时空坐标残留，验证 scene_state 硬不变量
+            storage.set_scene_state(world, {"location": "残留现场"})
+        return result
+
+    monkeypatch.setattr(storage, "undo_from", _residual_undo)
+    memory = FakeMemory(storage=storage)
+    result = await run_scenario(
+        scenario,
+        storage=storage,
+        memory=memory,
+        llm=build_golden_fake_llm(),
+        world_id=world_id,
+    )
+    assert result.invariants.rollback_clean is False
+    assert result.invariants.passed is False
+    assert any(
+        "scene_state" in detail for detail in result.invariants.details
+    )
 
 
 async def test_combat_dice_sequence_deterministic_across_worlds(storage):
