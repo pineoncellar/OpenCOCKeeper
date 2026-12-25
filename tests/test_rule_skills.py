@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import pytest
 
+from src.core.prompts import get_prompt
 from src.rules import skill_loader
 
 
@@ -49,6 +50,30 @@ def test_skill_cards_align_confirmed_combat_and_sanity_rules():
     assert "check_and_update_stats" in sanity and "duration_hours" in sanity
     for obsolete in ("心身残疾", "偏执妄想", "人际依赖", "歇斯底里"):
         assert obsolete not in sanity
+
+
+def test_skill_cards_and_director_align_check_restraint_and_social_matching():
+    checks = skill_loader.read_rule_skill("checks_and_push")
+    assert "是否需要检定" in checks["when"]
+    assert "被动察觉" in checks["when"]
+    assert "连环刷骰" in checks["when"]
+    checks_body = checks["content"]
+    assert "主动检定" in checks_body and "被动检定" in checks_body
+    assert "不连环刷骰" in checks_body
+    assert "隐藏线索" in checks_body
+
+    social = skill_loader.read_rule_skill("investigation_social")
+    social_body = social["content"]
+    assert "至少需要半小时" not in social_body
+    assert "实际扮演" in social_body and "RP" in social_body
+    assert "单一技能名" in social_body
+    assert "不连环" in social_body
+
+    director = get_prompt("director.system")
+    assert "被动察觉" in director
+    assert "不连环刷骰" in director
+    assert "实际 RP 匹配" in director
+    assert "单一技能名" in director
 
 
 def test_render_rule_skills_catalog_nonempty():
