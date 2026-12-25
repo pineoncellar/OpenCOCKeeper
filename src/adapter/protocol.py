@@ -19,10 +19,11 @@ from typing import Any
 
 
 class MessageType:
-    """统一消息类型常量：入站 PLAYER_INPUT / SYSTEM_CMD，出站 NARRATIVE / SYSTEM_MSG / SESSION_INFO。"""
+    """统一消息类型常量：入站 PLAYER_INPUT / SYSTEM_CMD / CONTINUE，出站 NARRATIVE / SYSTEM_MSG / SESSION_INFO。"""
 
     PLAYER_INPUT = "player_input"
     SYSTEM_CMD = "system_cmd"
+    CONTINUE = "continue_turn"
     NARRATIVE = "narrative"
     SYSTEM_MSG = "system_message"
     SESSION_INFO = "session_info"
@@ -62,6 +63,11 @@ class InboundMessage:
     def system_cmd(cls, command: str, session_id: str = "", **routing) -> "InboundMessage":
         """创建系统命令消息。"""
         return cls(type=MessageType.SYSTEM_CMD, text=command, session_id=session_id, **routing)
+
+    @classmethod
+    def continue_turn(cls, session_id: str = "", **routing) -> "InboundMessage":
+        """创建静默观察/继续推进消息（无玩家发言正文）。"""
+        return cls(type=MessageType.CONTINUE, text="", session_id=session_id, **routing)
 
     def to_dict(self) -> dict:
         """序列化为字典，供日志/转发使用。"""

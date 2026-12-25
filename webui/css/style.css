@@ -1021,6 +1021,17 @@ html, body {
     color: var(--text-muted);
 }
 
+.game-msg.player.observe {
+    color: var(--text-muted);
+    font-size: 12px;
+    font-style: italic;
+    text-align: right;
+}
+
+.game-msg.player.observe::before {
+    content: '';
+}
+
 .game-msg.system {
     color: var(--text-secondary);
     font-size: 12px;
@@ -1127,6 +1138,7 @@ html, body {
 }
 
 .game-input-row textarea {
+    min-width: 0;               /* 窄屏三控件不挤压溢出 */
     height: 44px;               /* 固定高度：不再随内容动态增高，多行在框内滚动 */
 }
 
@@ -1138,16 +1150,37 @@ html, body {
 .game-btn {
     background: var(--accent-blue);
     color: var(--bg-primary);
-    border: none;
+    border: 1px solid transparent;
     border-radius: 4px;
     padding: 8px 18px;
     font-size: 13px;
     font-weight: 600;
     cursor: pointer;
+    flex-shrink: 0;
 }
 
 .game-btn:hover {
     filter: brightness(1.1);
+}
+
+.game-btn.secondary {
+    background: transparent;
+    color: var(--text-secondary);
+    border: 1px solid var(--border);
+    font-weight: 500;
+}
+
+.game-btn.secondary:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: var(--accent-blue);
+    filter: none;
+}
+
+.game-btn.secondary:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    filter: none;
 }
 
 .game-quick {

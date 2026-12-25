@@ -311,10 +311,12 @@ async def settle_storylets(
     *,
     llm: Optional[Any] = None,
     tier: Optional[str] = None,
+    narration: str = "",
 ) -> dict:
     """回合后异步局部结算：只允许修改本轮主 Agent 实际翻阅的切片，产出 Patch 落库。
 
     检定失败等未真正落地的情形由结算模型保持原状；空列表零 LLM 快路径返回；
+    narration 为本轮玩家实际看到的演播文本，缺失时以占位提示回退；
     任何异常只记 warning 并返回空结果，绝不阻断主流程。
     """
     if not opened_cards:
@@ -348,6 +350,7 @@ async def settle_storylets(
                 "content": get_prompt(
                     "storylets.settle_user",
                     cards=_render_cards(cards, include_content=True),
+                    narration=(narration or "").strip() or "（无演播文本，参考导演裁决）",
                     directive=directive_text or "",
                     state_diff=diff_text,
                 ),
@@ -425,6 +428,7 @@ def schedule_storylet_settlement(
     *,
     llm: Optional[Any] = None,
     tier: Optional[str] = None,
+    narration: str = "",
 ) -> Optional[asyncio.Task]:
     """在当前事件循环挂接后台局部结算任务；同一世界串行等待前序任务完成。"""
     if not opened_cards:
@@ -452,6 +456,7 @@ def schedule_storylet_settlement(
             state_diff=state_diff,
             llm=llm,
             tier=tier,
+            narration=narration,
         )
 
     task = loop.create_task(_runner())

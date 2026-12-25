@@ -19,20 +19,30 @@ OUT_STATE_DIFF = "state_diff"
 
 
 def build_narrative_frame(
-    text: str, *, world_id: str = "", session_id: str = "",
+    text: str, *, world_id: str = "", session_id: str = "", reply_to: str = "",
 ) -> Dict[str, Any]:
-    """构造叙事出站帧：回合管线的玩家视角文本。"""
-    return {"type": OUT_NARRATIVE, "text": text, "world_id": world_id, "session_id": session_id}
+    """构造叙事出站帧：回合管线的玩家视角文本；reply_to 非空时回填原请求类型。"""
+    frame: Dict[str, Any] = {
+        "type": OUT_NARRATIVE, "text": text,
+        "world_id": world_id, "session_id": session_id,
+    }
+    if reply_to:
+        frame["reply_to"] = reply_to
+    return frame
 
 
 def build_system_frame(
-    text: str, *, level: str = "info", world_id: str = "", session_id: str = "",
+    text: str, *, level: str = "info", world_id: str = "",
+    session_id: str = "", reply_to: str = "",
 ) -> Dict[str, Any]:
-    """构造系统消息出站帧：level 取值 info/warn/error。"""
-    return {
+    """构造系统消息出站帧：level 取值 info/warn/error；reply_to 非空时原样回填。"""
+    frame: Dict[str, Any] = {
         "type": OUT_SYSTEM_MSG, "text": text, "level": level,
         "world_id": world_id, "session_id": session_id,
     }
+    if reply_to:
+        frame["reply_to"] = reply_to
+    return frame
 
 
 def build_session_frame(data: Dict[str, Any], *, session_id: str = "") -> Dict[str, Any]:

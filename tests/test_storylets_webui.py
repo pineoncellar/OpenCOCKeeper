@@ -273,6 +273,34 @@ def test_storylets_styles_present():
         assert token in source, f"style.css 缺少切片样式: {token}"
 
 
+def test_webui_game_client_exposes_continue_observe_controls():
+    game_src = (PROJECT_ROOT / "webui/js/components/game_client.js").read_text(
+        encoding="utf-8"
+    )
+    css_src = (PROJECT_ROOT / "webui/css/style.css").read_text(encoding="utf-8")
+    for token in (
+        'id="game-continue"',
+        "type: 'continue_turn'",
+        "_setContinuePending",
+        "_appendObserve",
+        "（继续观察）",
+        "this._wsConnected = false",
+        "this._wsConnected = status === 'connected'",
+        "if (!this._wsConnected)",
+        "当前未连接服务器，请等待重连后再点击继续。",
+        "frame.reply_to === 'continue_turn'",
+    ):
+        assert token in game_src, f"game_client.js 缺少继续观察前端契约: {token}"
+    assert "this.inputEl.disabled = true" not in game_src
+    for token in (
+        ".game-btn.secondary",
+        ".game-msg.player.observe",
+        "border: 1px solid transparent;",
+        "min-width: 0;",
+    ):
+        assert token in css_src, f"style.css 缺少继续观察样式: {token}"
+
+
 # ====================================================================
 # Eval Harness 回档一致性
 # ====================================================================

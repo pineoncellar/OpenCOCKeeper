@@ -2,7 +2,7 @@
 """
 @File     :   base.py
 @Desc     :   抽象适配器基类 — 所有 adapter（CLI / OneBot / Web）继承的统一接入层
-@Note     :   模板方法 run() 驱动 run_impl() 主循环；handle() 统一路由 SYSTEM_CMD / PLAYER_INPUT；
+@Note     :   模板方法 run() 驱动 run_impl() 主循环；handle() 统一路由 SYSTEM_CMD / CONTINUE / PLAYER_INPUT；
              本层持有 storage / memory / worker / llm，是窗口 id 到 world_id 映射的唯一边界，
              下游（run_narrated_turn / 存储 / 工具）只认 world_id，绝不接收窗口 id
 """
@@ -97,11 +97,65 @@ class AbstractAdapter(ABC):
     async def handle(self, msg: InboundMessage) -> OutboundMessage:
         """统一消息处理入口：InboundMessage -> OutboundMessage。
 
-        路由规则：SYSTEM_CMD -> 系统命令处理；PLAYER_INPUT -> 回合管线执行。
+        路由规则：SYSTEM_CMD -> 系统命令处理；CONTINUE -> 静默继续处理；PLAYER_INPUT -> 回合管线执行。
         """
         if msg.type == MessageType.SYSTEM_CMD:
             return await self._handle_system_cmd(msg.text, msg)
+        if msg.type == MessageType.CONTINUE:
+            return await self._handle_continue(msg)
         return await self._handle_player_input(msg.text, msg)
+
+    # ---- 内部路由：静默观察 / 继续推进 ----
+
+    async def _handle_continue(self, msg: InboundMessage) -> OutboundMessage:
+        """静默观察/继续推进 -> 复用标准回合管线，守卫建世流程/世界状态/战斗轮。"""
+        sid = msg.session_id
+        # 状态：建世两步流程进行中，拦截继续推进，避免误把静默指令当模组或角色卡输入
+        if self._pending_world_flow.get(sid) is not None:
+            return OutboundMessage.system_msg(
+                "当前正在创建世界，请先完成模组或角色卡选择，再继续推进。",
+                level="warn", session_id=sid,
+            )
+        world_id = msg.world_id or self._world_id  # 状态：消息已带世界优先，否则取会话当前世界
+        if not world_id:
+            return OutboundMessage.system_msg(
+                "当前未选择世界。请先用 /world start <世界ID> 开始游戏，或 /world load <世界ID> 载入。",
+                level="warn", session_id=sid,
+            )
+        world = self.storage.get_world(world_id)
+        if world is None:
+            return OutboundMessage.system_msg(
+                f"当前世界不存在（可能已被删除）: {world_id}",
+                level="warn", session_id=sid,
+            )
+        if world.get("status") == "ARCHIVED":  # 状态：归档世界只读拦截
+            return OutboundMessage.system_msg(
+                f"世界已归档（结团），只读不可继续游玩。"
+                f"载入其他世界或 /world start 开启新游戏。",
+                level="warn", session_id=sid,
+            )
+        if not self.storage.get_recent_turns(world_id, limit=1):
+            # 状态：未开场空世界拦截继续，避免跳过开场约束直接续推
+            return OutboundMessage.system_msg(
+                "当前世界尚未开场，请先完成开场或输入首个行动，再使用继续观察。",
+                level="warn", session_id=sid,
+            )
+        # 状态：战斗轮以显式行动或防御为准，静默继续会破坏轮次编排
+        cc = self.storage.get_combat_runtime(world_id)
+        if cc.get("in_combat"):
+            return OutboundMessage.system_msg(
+                "当前处于战斗轮，请直接声明行动或防御，暂不支持静默继续。",
+                level="warn", session_id=sid,
+            )
+        try:
+            from src.core.prompts import get_prompt
+
+            continue_text = get_prompt("pipeline.continue_action")
+        except Exception as e:  # noqa: BLE001  提示词读取失败不阻断静默推进
+            logger.debug(f"读取 pipeline.continue_action 失败: {e}")
+            continue_text = ""
+        continue_text = (continue_text or "").strip() or "（暂未开口或行动，保持沉默观察）"
+        return await self._handle_player_input(continue_text, msg)
 
     # ---- 内部路由：玩家输入 -> 回合管线 ----
 
@@ -186,6 +240,13 @@ class AbstractAdapter(ABC):
 
         if low in ("/help", "/h"):
             return OutboundMessage.system_msg(_HELP_TEXT, session_id=sid)
+        if low in ("/continue", "/c"):
+            return await self._handle_continue(msg)
+        if low.startswith("/continue ") or low.startswith("/c "):
+            return OutboundMessage.system_msg(
+                "用法: /continue 或 /c（该命令不接受额外参数）",
+                level="warn", session_id=sid,
+            )
         if low.startswith("/world"):
             return await self._handle_world_cmd(cmd.strip(), sid)
         if low in ("/status", "/st"):
@@ -982,6 +1043,7 @@ _HELP_TEXT = (
     "  /card use <种子id>         - 把种子角色拷贝到当前世界\n"
     "  /card delete <种子id>      - 删除种子库中的角色卡\n"
     "======= 游戏 =======\n"
+    "  /continue /c               - 暂不插话，观察世界与 NPC 自然推进下一拍\n"
     "  /status                    - 查看当前世界与 PC 状态\n"
     "  /rollback                  - 列出最近轮次\n"
     "  /rollback <N>              - 回档到第 N 轮之前（物理 + 语义双侧；归档世界回滚即解除结团）\n"

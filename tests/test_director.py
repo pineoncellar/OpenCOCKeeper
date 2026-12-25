@@ -203,6 +203,55 @@ def test_director_system_compact_and_prompts_yaml_clean():
     assert "hidden_notes" in data["directive"]["params"]
 
 
+def test_prompts_align_world_pacing_and_observe_continue():
+    """任务卡当底牌而非清单：静态留步/动态施压/沉默观察续推与部分披露结算口径齐备。"""
+    data = yaml.safe_load(PROMPTS_FILE.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    director = get_prompt("director.system")
+    assert estimate_tokens(director) <= 1100
+    assert "渐进披露" in director
+    assert "并非本轮必须倒空的任务清单" in director
+    assert "静态探索留步" in director and "动态危机施压" in director
+    assert "严禁跨时间轴快进" in director
+
+    present = get_prompt("directive.present_directive")
+    assert "翻开卡片仅作底牌" in present
+    assert "绝不意味着必须单轮倒空" in present
+    assert "严禁跨时间轴快进成过场" in present
+    assert "动态危机与高紧迫遭遇则按世界客观流速主动施压" in present
+    assert "保持沉默观察" in present and "自然续推下一拍" in present
+    assert "允许透露的 1~2 个简短信息点" not in present
+    directive_param = get_prompt("directive.params.narrative_directive")
+    assert "允许透露的 1~2 个简短信息点" not in directive_param
+    assert "导演手记" in directive_param
+    assert "以工具说明为准" in directive_param
+    assert "严禁跨时间轴快进" not in directive_param
+
+    narrator = get_prompt("narrator.system")
+    assert "跨拍快进" in narrator
+    assert "若【本轮玩家行动】缺失（如开场 Turn 0 玩家尚未行动）" in narrator
+    assert "保持沉默观察" in narrator and "并非开场 Turn 0" in narrator
+    assert "绝不替玩家补写动作、台词或心理" in narrator
+
+    settle = get_prompt("storylets.settle_system")
+    assert "【已披露】" in settle and "【未披露】" in settle
+    assert "严禁提前 consume" in settle
+    assert "严禁附带或篡改 repeatable" in settle
+    assert "供后续回合承接并在剩余部分披露完毕后 consume" in settle
+    assert "以本轮玩家实际看到的演播叙事为准" in settle
+    assert '{"op": "update", "id": "...", "content": "新正文"}' in settle
+    settle_user = get_prompt("storylets.settle_user")
+    assert "本轮玩家实际看到的演播叙事" in settle_user
+
+    maintain = get_prompt("storylets.maintain_system")
+    assert "【已披露】/【未披露】" in maintain
+    assert "不得丢失已披露边界" in maintain
+
+    continue_action = get_prompt("pipeline.continue_action")
+    assert continue_action.strip()
+    assert "沉默观察" in continue_action
+
+
 def test_extract_scene_state_and_hidden_notes_normalize():
     """scene_state 仅保留三字段非空值，hidden_notes 仅接受文本并去空白。"""
     assert extract_scene_state(None) is None

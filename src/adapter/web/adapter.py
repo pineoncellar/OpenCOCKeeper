@@ -62,9 +62,9 @@ class WebAdapter(AbstractAdapter):
     # ====================================================================
 
     async def parse(self, raw_input: Any) -> InboundMessage:
-        """JSON 帧 -> InboundMessage：type 决定 player_input / system_cmd。
+        """JSON 帧 -> InboundMessage：type 决定 player_input / system_cmd / continue_turn。
 
-        入站帧形如 {"type": "player_input"|"system_cmd", "text": "..."}；
+        入站帧形如 {"type": "player_input"|"system_cmd"|"continue_turn", "text": "..."}；
         world_id 以会话当前指针 _world_id 填充（与 CLI 一致）。
         """
         if isinstance(raw_input, str):
@@ -82,6 +82,9 @@ class WebAdapter(AbstractAdapter):
             user_id=frame.get("user_id", "web-user"),
             world_id=self._world_id or "",
         )
+        if ftype == MessageType.CONTINUE:
+            # 状态：继续帧无玩家正文，直接按类型构造消息，绕开 / 命令与空文本判定
+            return InboundMessage.continue_turn(self.session_id, **routing)
         if ftype == MessageType.SYSTEM_CMD or text.startswith("/"):
             return InboundMessage.system_cmd(text, self.session_id, **routing)
         return InboundMessage.player_input(text, self.session_id, **routing)
@@ -90,9 +93,11 @@ class WebAdapter(AbstractAdapter):
         """OutboundMessage -> JSON 帧推送到 WebSocket；未绑定连接时丢弃。"""
         if self._ws is None or self._ws.closed:
             return
+        reply_to = str(message.data.get("reply_to") or "")
         if message.type == MessageType.NARRATIVE:
             frame = build_narrative_frame(
-                message.text, world_id=message.world_id, session_id=self.session_id,
+                message.text, world_id=message.world_id,
+                session_id=self.session_id, reply_to=reply_to,
             )
         elif message.type == MessageType.SESSION_INFO:
             frame = build_session_frame(message.data, session_id=self.session_id)
@@ -101,6 +106,7 @@ class WebAdapter(AbstractAdapter):
                 message.text,
                 level=str(message.data.get("level", "info")),
                 world_id=message.world_id, session_id=self.session_id,
+                reply_to=reply_to,
             )
         await self._ws.send_json(frame)
 
@@ -131,7 +137,8 @@ class WebAdapter(AbstractAdapter):
         使前端角色面板在 /world load|start|rollback 后即时同步实体快照。
         """
         msg = await self.parse(raw)
-        if not msg.type or not msg.text:
+        # 状态：继续帧允许空正文穿透，其余帧空正文直接丢弃
+        if not msg.type or (not msg.text and msg.type != MessageType.CONTINUE):
             return None
         # 状态：/quit 仅对 Web 连接关闭连接（不退出进程）
         if msg.type == MessageType.SYSTEM_CMD and msg.text.strip().lower() in ("/quit", "/q"):
@@ -140,6 +147,9 @@ class WebAdapter(AbstractAdapter):
             return None
         prev_world = self._world_id
         out = await self.handle(msg)
+        if msg.type == MessageType.CONTINUE:
+            # 状态：继续帧回包标记 reply_to，前端仅凭此精确解锁继续按钮
+            out.data["reply_to"] = MessageType.CONTINUE
         await self.send(out)
         # 状态：系统命令、/world 系列变更或会话世界指针变化（含 /world start 两步交互收尾）
         # 后推送会话刷新帧，使前端角色面板与 Worlds 面板即时同步

@@ -100,6 +100,7 @@ def test_storylets_prompts_present_and_formattable():
     settle_user = get_prompt(
         "storylets.settle_user",
         cards="- [s_a] 标题",
+        narration="【档案室 - 夜】玩家只看到了第一段事实。",
         directive="检定失败",
         state_diff="{}",
     )
@@ -113,9 +114,14 @@ def test_storylets_prompts_present_and_formattable():
     )
     assert "本轮主 Agent 实际翻阅" in settle_system
     assert "patches" in settle_system and "consume" in settle_system
+    assert "以本轮玩家实际看到的演播叙事为准" in settle_system
+    assert "严禁附带或篡改 repeatable" in settle_system
+    assert "本轮玩家实际看到的演播叙事" in settle_user
+    assert "玩家只看到了第一段事实" in settle_user
     assert "检定失败" in settle_user and "s_a" in settle_user
     assert "严禁历史回灌" in maintain_system
     assert "特例覆写优先" in maintain_system and "update" in maintain_system
+    assert "不得丢失已披露边界" in maintain_system
     assert "when 书写铁律" in maintain_system and "未来所有会撞上" in maintain_system
     assert "主动退场" in maintain_system and "retire" in maintain_system
     assert "scope" in maintain_system and "patches" in maintain_system
@@ -295,6 +301,105 @@ async def test_settle_only_allows_actually_opened_cards(
     assert reasons["s_rumor"] == "id_not_allowed"
     assert storage.get_storylet(world_id, "s_hack") is None
     assert storage.get_storylet(world_id, "s_rumor")["status"] == "active"
+
+
+async def test_settle_partial_disclosure_update_then_consume_and_rollback(
+    storage, world_id, fake_llm
+):
+    """部分披露先 update 分段保留，异步结算后 consume，逐轮回档精确复原。"""
+    original_content = "事实A。事实B。"
+    storage.seed_storylets(
+        world_id,
+        [
+            {
+                "id": "s_partial",
+                "scope": "档案室",
+                "title": "双段事实",
+                "when": "玩家翻阅档案",
+                "content": original_content,
+                "repeatable": False,
+            }
+        ],
+    )
+    _seed_turn(storage, world_id, turn_num=1, action="翻开档案第一页")
+    card = storage.get_storylet(world_id, "s_partial")
+    partial_content = "【已披露】事实A。【未披露】事实B。"
+    narration1 = "【档案室 - 夜】你翻开第一页，只读到事实A。"
+    fake_llm.set_response(
+        "fast",
+        json.dumps(
+            {
+                "patches": [
+                    {
+                        "op": "update",
+                        "id": "s_partial",
+                        "content": partial_content,
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+    )
+    result1 = await settle_storylets(
+        storage,
+        world_id,
+        1,
+        [card],
+        "### 规则裁决\n- 只读到第一段事实。",
+        state_diff={},
+        llm=fake_llm.call,
+        narration=narration1,
+    )
+    assert [e["op"] for e in result1["applied"]] == ["update"]
+    after_turn1 = storage.get_storylet(world_id, "s_partial")
+    assert after_turn1["status"] == "active"
+    assert after_turn1["repeatable"] is False
+    assert "【已披露】" in after_turn1["content"]
+    assert "【未披露】" in after_turn1["content"]
+    settle_call1 = fake_llm.calls[-1]
+    assert settle_call1["tier"] == "fast"
+    assert "以本轮玩家实际看到的演播叙事为准" in settle_call1["messages"][0]["content"]
+    assert "严禁附带或篡改 repeatable" in settle_call1["messages"][0]["content"]
+    assert narration1 in settle_call1["messages"][1]["content"]
+
+    _seed_turn(storage, world_id, turn_num=2, action="追问第二段事实")
+    narration2 = "【档案室 - 夜】他追问下去，事实B也浮出水面。"
+    fake_llm.set_response(
+        "fast",
+        json.dumps(
+            {"patches": [{"op": "consume", "id": "s_partial"}]},
+            ensure_ascii=False,
+        ),
+    )
+    task = schedule_storylet_settlement(
+        storage,
+        world_id,
+        2,
+        [after_turn1],
+        "### 规则裁决\n- 剩余事实已披露完毕。",
+        state_diff={},
+        llm=fake_llm.call,
+        narration=narration2,
+    )
+    assert task is not None
+    await wait_pending_settlement(world_id, timeout=None)
+    await asyncio.sleep(0)
+    assert storage.get_storylet(world_id, "s_partial")["status"] == "consumed"
+    settle_call2 = fake_llm.calls[-1]
+    assert "以本轮玩家实际看到的演播叙事为准" in settle_call2["messages"][0]["content"]
+    assert narration2 in settle_call2["messages"][1]["content"]
+
+    await rollback_world(storage, FakeMemory(storage=storage), world_id, 2)
+    restored_turn1 = storage.get_storylet(world_id, "s_partial")
+    assert restored_turn1["status"] == "active"
+    assert restored_turn1["content"] == partial_content
+    assert restored_turn1["repeatable"] is False
+
+    await rollback_world(storage, FakeMemory(storage=storage), world_id, 1)
+    restored_initial = storage.get_storylet(world_id, "s_partial")
+    assert restored_initial["status"] == "active"
+    assert restored_initial["content"] == original_content
+    assert restored_initial["repeatable"] is False
 
 
 async def test_settle_empty_and_exception_graceful(storage, world_id, fake_llm):

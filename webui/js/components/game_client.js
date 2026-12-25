@@ -16,6 +16,9 @@ class GameClient {
         this.worldId = null;
         this._bannerWorldId = null;
         this.statusEl = null;
+        this.continueBtn = null;
+        this._continuePending = false;
+        this._wsConnected = false;
         this.onSessionChange = null;
     }
 
@@ -36,6 +39,7 @@ class GameClient {
                     <div class="game-input-row">
                         <textarea id="game-input" rows="1" placeholder="输入行动... 或 /命令（Ctrl+Enter / Shift+Enter 换行）" autocomplete="off" spellcheck="false"></textarea>
                         <button class="game-btn" id="game-send">发送</button>
+                        <button class="game-btn secondary" id="game-continue" title="暂不插话，观察世界与 NPC 自然推进下一拍">继续</button>
                     </div>
                     <div class="game-quick">
                         <button class="game-chip" data-cmd="/help">/help</button>
@@ -65,8 +69,11 @@ class GameClient {
         this.bannerEl = this.container.querySelector('#game-banner');
         this.panelEl = this.container.querySelector('#game-panel');
         this.inputEl = this.container.querySelector('#game-input');
+        this.continueBtn = this.container.querySelector('#game-continue');
+        this._continuePending = false;
 
         this.container.querySelector('#game-send').addEventListener('click', () => this._sendInput());
+        this.continueBtn.addEventListener('click', () => this._sendContinue());
         // 状态：Enter 无修饰键=发送消息；Ctrl+Enter / Shift+Enter / Meta+Enter（含组合）=
         // 手动在光标处插入换行——textarea 中 Shift+Enter 默认换行但 Ctrl+Enter 无默认行为，
         // 统一走 _insertNewline 手动插入，保证三种修饰键行为一致
@@ -129,6 +136,10 @@ class GameClient {
         this.ws = new WSClient('/ws/game', {
             onFrame: (frame) => this._onFrame(frame),
             onStatus: (status) => {
+                this._wsConnected = status === 'connected';   // 状态：同步连接态供继续按钮离线保护判断
+                if (status === 'disconnected') {
+                    this._setContinuePending(false);   // 状态：断线复位继续按钮，避免回包丢失后永久置灰
+                }
                 if (!this.statusEl) return;
                 this.statusEl.textContent = status === 'connected' ? '● 已连接' :
                     status === 'connecting' ? '● 连接中' : '● 已断开';
@@ -145,9 +156,12 @@ class GameClient {
     _onFrame(frame) {
         switch (frame.type) {
             case 'narrative':
+                // 状态：仅匹配 continue_turn 回包才解锁，避免并发普通行动或 /status 提前解锁
+                if (frame.reply_to === 'continue_turn') this._setContinuePending(false);
                 this._appendNarration(frame.text, frame.world_id || this.worldId);
                 break;
             case 'system_message':
+                if (frame.reply_to === 'continue_turn') this._setContinuePending(false);
                 this._appendSystem(frame.text, frame.level || 'info');
                 break;
             case 'session_info':
@@ -334,6 +348,34 @@ class GameClient {
         const block = document.createElement('div');
         block.className = 'game-msg player';
         block.textContent = text;
+        this.logEl.appendChild(block);
+        this._scrollBottom();
+    }
+
+    _setContinuePending(pending) {
+        // 状态：继续按钮仅在等待回包时禁用防连点，主输入框与发送按钮保持可用
+        this._continuePending = pending;
+        if (!this.continueBtn) return;
+        this.continueBtn.disabled = pending;
+        this.continueBtn.textContent = pending ? '推进中...' : '继续';
+    }
+
+    _sendContinue() {
+        if (this._continuePending) return;
+        if (!this._wsConnected) {
+            // 状态：离线或连接中不入队不置灰，仅给轻提示等待重连
+            this._appendSystem('当前未连接服务器，请等待重连后再点击继续。', 'warn');
+            return;
+        }
+        this._setContinuePending(true);
+        this._appendObserve();
+        this.ws.send({ type: 'continue_turn' });
+    }
+
+    _appendObserve() {
+        const block = document.createElement('div');
+        block.className = 'game-msg player observe';
+        block.textContent = '（继续观察）';
         this.logEl.appendChild(block);
         this._scrollBottom();
     }

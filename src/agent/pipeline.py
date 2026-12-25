@@ -337,6 +337,7 @@ async def run_narrated_turn(
                 directive.narrative_directive,
                 state_diff=directive.state_changes,
                 llm=llm if llm is not None else getattr(director, "_llm", None),
+                narration=narration,
             )
         except Exception as e:  # noqa: BLE001  结算调度失败仅告警，不影响本轮交付
             logger.warning(

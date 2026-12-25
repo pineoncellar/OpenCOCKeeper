@@ -348,6 +348,16 @@ async def _step_stats_then_directive(narrative="### 规则裁决\n- 侦查成功
     return step
 
 
+def _seed_opening_turn(storage, world_id):
+    """预置 Turn 0 开场轮次，对齐真实已开场世界。"""
+    storage.append_turn(
+        world_id,
+        turn_num=0,
+        context_data={"user": "", "assistant": "[事务所 - 门廊 - 夜/雨] 开场画面。"},
+        state_diff={},
+    )
+
+
 async def test_player_input_runs_pipeline(storage, world_id, fake_llm):
     """玩家输入在有世界时触发回合管线，返回玩家视角叙事，并落库轮次。"""
     fake_llm.set_response("smart", await _step_directive())
@@ -677,3 +687,253 @@ async def test_web_adapter_pushes_session_refresh_after_world_start_and_delete(
     session_frames = [f for f in sent if f.get("type") == "session_info"]
     assert len(session_frames) == 1
     assert session_frames[0]["data"]["world_id"] is None
+
+
+# ============================================
+# 继续观察协议与安全路由
+# ============================================
+
+
+def test_continue_message_type_and_factory():
+    """CONTINUE 常量与 continue_turn 工厂：无正文，保留会话与路由字段。"""
+    assert MessageType.CONTINUE == "continue_turn"
+    msg = InboundMessage.continue_turn(
+        session_id="web-1", platform="web", world_id="world_001_x",
+    )
+    assert msg.type == MessageType.CONTINUE
+    assert msg.text == ""
+    assert msg.session_id == "web-1"
+    assert msg.platform == "web"
+    assert msg.world_id == "world_001_x"
+
+
+async def test_web_continue_frame_drives_pipeline_and_rollback(
+    storage, world_id, fake_llm
+):
+    """continue_turn 帧穿透空正文校验驱动管线落库，并支持 /rollback 撤销该轮。"""
+    from src.core.prompts import get_prompt
+
+    _seed_opening_turn(storage, world_id)
+    fake_llm.set_response("smart", await _step_directive())
+    memory = FakeMemory(storage=storage)
+    adapter = WebAdapter(storage=storage, memory=memory, llm=fake_llm.call)
+    adapter._world_id = world_id
+
+    parsed_str = await adapter.parse('{"type": "continue_turn"}')
+    assert parsed_str.type == MessageType.CONTINUE
+    assert parsed_str.text == ""
+    assert parsed_str.session_id == adapter.session_id
+    assert parsed_str.world_id == world_id
+    parsed_dict = await adapter.parse({"type": "continue_turn", "text": "忽略正文"})
+    assert parsed_dict.type == MessageType.CONTINUE
+    assert parsed_dict.text == ""
+
+    out = await adapter.handle_inbound('{"type": "continue_turn"}')
+    assert out is not None
+    assert out.type == MessageType.NARRATIVE
+    recent = storage.get_recent_turns(world_id, limit=5)
+    assert len(recent) == 2
+    assert recent[0]["turn_num"] == 0
+    assert recent[-1]["context_data"]["user"] == get_prompt("pipeline.continue_action")
+
+    rolled = await adapter.handle(InboundMessage.system_cmd("/rollback 1", session_id="s"))
+    assert rolled.type == MessageType.SYSTEM_MSG
+    assert "已回档" in rolled.text
+    assert storage.next_turn_num(world_id) == 1
+
+
+async def test_continue_slash_commands_and_help(storage, world_id, fake_llm):
+    """/continue 与 /c 复用同一静默推进逻辑，/help 游戏区列出 /continue。"""
+    from src.core.prompts import get_prompt
+
+    _seed_opening_turn(storage, world_id)
+    fake_llm.set_response("smart", await _step_directive())
+    adapter = WebAdapter(storage=storage, llm=fake_llm.call)
+    adapter._world_id = world_id
+
+    out_continue = await adapter.handle(
+        InboundMessage.system_cmd("/continue", session_id="s")
+    )
+    assert out_continue.type == MessageType.NARRATIVE
+    out_c = await adapter.handle(InboundMessage.system_cmd("/c", session_id="s"))
+    assert out_c.type == MessageType.NARRATIVE
+
+    recent = storage.get_recent_turns(world_id, limit=5)
+    turns = [t for t in recent if t["turn_num"] >= 1]
+    assert len(turns) == 2
+    assert turns[0]["context_data"]["user"] == get_prompt("pipeline.continue_action")
+    assert turns[1]["context_data"]["user"] == get_prompt("pipeline.continue_action")
+
+    helps = await adapter.handle(InboundMessage.system_cmd("/help", session_id="s"))
+    assert helps.type == MessageType.SYSTEM_MSG
+    assert "/continue" in helps.text
+
+
+async def test_continue_without_world_rejected(storage, fake_llm):
+    """未载入世界或世界不存在时静默继续被拦截，不调用 LLM。"""
+    adapter = WebAdapter(storage=storage, llm=fake_llm.call)
+
+    out = await adapter.handle(InboundMessage.continue_turn(session_id="s"))
+    assert out.type == MessageType.SYSTEM_MSG
+    assert out.data["level"] == "warn"
+    assert "未选择世界" in out.text
+
+    missing = InboundMessage.continue_turn(session_id="s", world_id="world_999_nope")
+    out = await adapter.handle(missing)
+    assert out.type == MessageType.SYSTEM_MSG
+    assert out.data["level"] == "warn"
+    assert "世界不存在" in out.text
+    assert fake_llm.calls == []
+
+
+async def test_continue_archived_world_rejected(storage, world_id, fake_llm):
+    """归档世界只读：静默继续返回 warn 且不调用 LLM。"""
+    storage.update_world(world_id, status="ARCHIVED")
+    adapter = WebAdapter(storage=storage, llm=fake_llm.call)
+    adapter._world_id = world_id
+
+    out = await adapter.handle(InboundMessage.continue_turn(session_id="s"))
+    assert out.type == MessageType.SYSTEM_MSG
+    assert out.data["level"] == "warn"
+    assert "已归档" in out.text
+    assert fake_llm.calls == []
+
+
+async def test_continue_blocked_during_world_flow(storage, fake_llm):
+    """建世两步流程中拦截继续，且不消费 _pending_world_flow 的当前步骤。"""
+    adapter = WebAdapter(storage=storage, llm=fake_llm.call)
+    await adapter.handle(InboundMessage.system_cmd("/world start test1", session_id="s"))
+    await adapter.handle(
+        InboundMessage.player_input(TEST_MODULE_NAME, session_id="s")
+    )
+    assert adapter._pending_world_flow["s"]["step"] == "card"
+
+    out = await adapter.handle(InboundMessage.continue_turn(session_id="s"))
+    assert out.type == MessageType.SYSTEM_MSG
+    assert out.data["level"] == "warn"
+    assert "当前正在创建世界" in out.text
+    pending = adapter._pending_world_flow.get("s")
+    assert pending is not None
+    assert pending["step"] == "card"
+    assert pending["module_name"] == TEST_MODULE_NAME
+    assert storage.get_world("test1") is None
+    assert fake_llm.calls == []
+
+
+async def test_continue_in_combat_rejected(storage, world_id, fake_llm):
+    """战斗轮中拦截静默继续，提示显式声明行动或防御，不调用 LLM。"""
+    _seed_opening_turn(storage, world_id)
+    storage.set_combat_runtime(world_id, {"in_combat": True})
+    adapter = WebAdapter(storage=storage, llm=fake_llm.call)
+    adapter._world_id = world_id
+
+    out = await adapter.handle(InboundMessage.continue_turn(session_id="s"))
+    assert out.type == MessageType.SYSTEM_MSG
+    assert out.data["level"] == "warn"
+    assert "战斗轮" in out.text
+    assert fake_llm.calls == []
+
+
+async def test_continue_unopened_world_rejected(storage, world_id, fake_llm):
+    """尚未开场（0 轮）的世界点击继续被 warn 拦截，不调用 LLM。"""
+    adapter = WebAdapter(storage=storage, llm=fake_llm.call)
+    adapter._world_id = world_id
+
+    out = await adapter.handle(InboundMessage.continue_turn(session_id="s"))
+    assert out.type == MessageType.SYSTEM_MSG
+    assert out.data["level"] == "warn"
+    assert "尚未开场" in out.text
+    assert fake_llm.calls == []
+
+
+async def test_continue_slash_command_extra_args_rejected(storage, fake_llm):
+    """/continue 与 /c 带额外参数时返回用法提示，不触发管线或 LLM。"""
+    adapter = WebAdapter(storage=storage, llm=fake_llm.call)
+    for cmd in ("/continue extra", "/c 1"):
+        out = await adapter.handle(InboundMessage.system_cmd(cmd, session_id="s"))
+        assert out.type == MessageType.SYSTEM_MSG
+        assert out.data["level"] == "warn"
+        assert "用法" in out.text
+        assert "不接受额外参数" in out.text
+    assert fake_llm.calls == []
+
+
+class _CollectingWS:
+    """假 WebSocket：收集 send_json 帧供断言出站结构。"""
+
+    closed = False
+
+    def __init__(self):
+        self.frames = []
+
+    async def send_json(self, payload):
+        self.frames.append(payload)
+
+
+async def test_web_continue_emits_reply_to_and_state_diff_frames(
+    storage, world_id, fake_llm
+):
+    """继续帧真实推送带 reply_to 的叙事与 state_diff，普通行动与 /status 不带 reply_to。"""
+    _seed_opening_turn(storage, world_id)
+    fake_llm.set_response("smart", await _step_directive())
+    ws = _CollectingWS()
+    adapter = WebAdapter(storage=storage, llm=fake_llm.call, ws=ws)
+    adapter._world_id = world_id
+
+    out = await adapter.handle_inbound('{"type": "continue_turn"}')
+    assert out is not None and out.type == MessageType.NARRATIVE
+    narrative_frames = [f for f in ws.frames if f.get("type") == "narrative"]
+    assert narrative_frames and narrative_frames[-1].get("reply_to") == "continue_turn"
+    state_diffs = [f for f in ws.frames if f.get("type") == "state_diff"]
+    assert state_diffs and "reply_to" not in state_diffs[-1]
+
+    ws.frames.clear()
+    fake_llm.set_response("smart", await _step_directive())
+    action_out = await adapter.handle_inbound(
+        {"type": "player_input", "text": "调查员环顾四周"}
+    )
+    assert action_out is not None and action_out.type == MessageType.NARRATIVE
+    assert ws.frames
+    assert all(f.get("reply_to") != "continue_turn" for f in ws.frames)
+
+    ws.frames.clear()
+    status_out = await adapter.handle_inbound({"type": "system_cmd", "text": "/status"})
+    assert status_out is not None and status_out.type == MessageType.SYSTEM_MSG
+    assert ws.frames
+    assert all(f.get("reply_to") != "continue_turn" for f in ws.frames)
+
+
+async def test_web_continue_ending_emits_reply_to_and_session_info(
+    storage, world_id, fake_llm
+):
+    """continue_turn 触发终局后推送带 reply_to 的叙事与 world_id=None 的 session_info。"""
+    _seed_opening_turn(storage, world_id)
+    memory = FakeMemory(storage=storage)
+    fake_llm.set_response(
+        "smart",
+        {
+            "text": None,
+            "tool_calls": [
+                {
+                    "id": "c_end",
+                    "name": "present_directive",
+                    "arguments": {
+                        "narrative_directive": "终局手记：真相落幕，一切归于沉寂。",
+                        "is_ending": True,
+                        "ending_type": "TD",
+                    },
+                }
+            ],
+        },
+    )
+    ws = _CollectingWS()
+    adapter = WebAdapter(storage=storage, memory=memory, llm=fake_llm.call, ws=ws)
+    adapter._world_id = world_id
+
+    out = await adapter.handle_inbound('{"type": "continue_turn"}')
+    assert out is not None and out.type == MessageType.NARRATIVE
+    assert adapter._world_id is None
+    narrative_frames = [f for f in ws.frames if f.get("type") == "narrative"]
+    assert narrative_frames and narrative_frames[-1].get("reply_to") == "continue_turn"
+    session_frames = [f for f in ws.frames if f.get("type") == "session_info"]
+    assert session_frames and session_frames[-1]["data"]["world_id"] is None
