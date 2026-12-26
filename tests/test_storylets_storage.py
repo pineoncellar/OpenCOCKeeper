@@ -51,7 +51,6 @@ def test_migration_13_tables_and_idempotent(tmp_path):
     db.migrate(MIGRATIONS[:11])
     assert db.user_version() == 11
     s = Storage(db=db)
-    assert db.user_version() == 14
     assert db.user_version() == len(MIGRATIONS)
     s.migrate()  # 状态：重复迁移保持幂等
     conn = db.connect()
@@ -89,7 +88,7 @@ def test_migration_13_tables_and_idempotent(tmp_path):
     # 状态：回拨版本号重跑迁移 13/14，对象已存在仍须幂等不报错
     with db.transaction() as conn:
         conn.execute("PRAGMA user_version = 12")
-    assert db.migrate(MIGRATIONS) == 14
+    assert db.migrate(MIGRATIONS) == len(MIGRATIONS)
 
 
 # ====================================================================
@@ -782,7 +781,7 @@ def test_migration_14_cleans_existing_dirty_scopes_idempotent(tmp_path):
         )
 
     Storage(db=db)
-    assert db.user_version() == 14
+    assert db.user_version() == len(MIGRATIONS)
     conn = db.connect()
     try:
         scopes = {
@@ -804,7 +803,7 @@ def test_migration_14_cleans_existing_dirty_scopes_idempotent(tmp_path):
     # 状态：回拨版本号重跑迁移 14，清洗结果保持幂等
     with db.transaction() as conn:
         conn.execute("PRAGMA user_version = 13")
-    assert db.migrate(MIGRATIONS) == 14
+    assert db.migrate(MIGRATIONS) == len(MIGRATIONS)
 
 
 def test_dirty_scope_row_matches_list_and_search_filters(storage, world_id):

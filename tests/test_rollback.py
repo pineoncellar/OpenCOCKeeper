@@ -14,7 +14,7 @@ import re
 
 import pytest
 
-from src.core.exceptions import TurnNotFoundError
+from src.core.exceptions import MemoryOperationError, TurnNotFoundError
 from src.memory import (
     ConsolidationWorker,
     FakeMemory,
@@ -289,6 +289,90 @@ async def test_rollback_world_mid_batch_restores_pre_batch_summary(storage, worl
     assert backend.count(world_id) == 1
     assert storage.get_world(world_id)["global_recap"] == "recap_0"
     assert storage.get_world(world_id)["table_profile"] == "profile_0"
+
+
+async def test_mid_batch_rollback_replays_only_summary_after_pruning(
+    tmp_db, world_id, fake_llm
+):
+    """批中回档后，保留轮次即使已被窗口裁剪也只补摘要和侧写，不重复写 RAG。"""
+    from src.storage.storage import Storage
+
+    storage = Storage(db=tmp_db, turns_window=3)
+    backend = FakeMemoryBackend()
+    memory = Memory(backend=backend, storage=storage)
+    _append_turns(storage, world_id, 3)
+    fake_llm.set_response("standard", _three_events_llm)
+    await memory.consolidate(world_id)
+    await rollback_world(storage, memory, world_id, 3)
+    assert storage.get_turn(world_id, 1)["solidified"] == 1
+    assert backend.count(world_id) == 2
+
+    for n in (3, 4):
+        storage.append_turn(
+            world_id, turn_num=n, context_data={"user": f"新行动 {n}"}, state_diff={}
+        )
+    assert storage.get_turn(world_id, 1) is None
+    saved = storage.export_world(world_id)
+    storage.delete_world(world_id)
+    storage.import_world(saved, world_id)
+
+    prompts = {}
+
+    def standard(messages):
+        content = messages[0]["content"]
+        if "原子事件" in content:
+            prompts["events"] = content
+            turn = 4 if "新行动 4" in content else 3
+            return json.dumps([{"event": "新事件", "turn": turn}])
+        prompts["recap" if "前情提要整理器" in content else "profile"] = content
+        return "ok"
+
+    def fail_profile(messages):
+        return "" if "牌桌观察员" in messages[0]["content"] else standard(messages)
+
+    fake_llm.set_response("standard", fail_profile)
+    with pytest.raises(MemoryOperationError):
+        await memory.consolidate(world_id, up_to_turn=3)
+    assert backend.count(world_id) == 2
+    assert not storage.get_world(world_id)["global_recap"]
+
+    fake_llm.set_response("standard", standard)
+    result = await memory.consolidate(world_id, up_to_turn=3)
+    assert result.turns_solidified == [3]
+    assert backend.count(world_id) == 3
+    assert "玩家行动" not in prompts["events"]
+    for field in ("recap", "profile"):
+        assert "玩家行动 1" in prompts[field] and "玩家行动 2" in prompts[field]
+        assert "玩家行动 3" not in prompts[field]
+        assert "新行动 4" not in prompts[field]
+    await memory.consolidate(world_id)
+    assert "玩家行动" not in prompts["recap"] + prompts["profile"]
+    assert backend.count(world_id) == 4
+
+    # 二次回档再次撤销补写的摘要。第 1 轮已不在近程窗口，仍需参与下次固化。
+    await rollback_world(storage, memory, world_id, 3)
+    assert [t["turn_num"] for t in storage.get_pending_summary_turns(world_id, 3)] == [1, 2]
+    await rollback_world(storage, memory, world_id, 2)
+    assert storage.next_turn_num(world_id) == 2
+    assert [t["turn_num"] for t in storage.get_pending_summary_turns(world_id, 3)] == [1]
+
+
+def test_rollback_keeps_pruned_prefix_until_batch_leaves_window(tmp_db, world_id):
+    from src.storage.storage import Storage
+
+    storage = Storage(db=tmp_db, turns_window=3)
+    _append_turns(storage, world_id, 3)
+    storage.commit_consolidation(world_id, [1, 2, 3], global_recap="recap")
+    storage.append_turn(world_id, turn_num=4)
+    assert storage.get_turn(world_id, 1) is None
+    storage.undo_from(world_id, 3)
+    assert [t["turn_num"] for t in storage.get_pending_summary_turns(world_id, 3)] == [1, 2]
+
+    storage.append_turn(world_id, turn_num=3)
+    storage.commit_consolidation(world_id, [1, 2, 3], global_recap="updated")
+    for n in (4, 5, 6):
+        storage.append_turn(world_id, turn_num=n)
+    assert storage.export_world(world_id)["pending_summary_turns"] == []
 
 
 def test_undo_turn_restores_summary(storage, world_id):

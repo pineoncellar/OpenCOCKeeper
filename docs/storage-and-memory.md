@@ -6,14 +6,15 @@
 
 ---
 
-## SQLite 七表结构
+## SQLite 表结构
 
-系统使用单库多世界模式，所有业务表以 `world_id` 隔离，由 `src/storage/schema.py` 的 `MIGRATIONS` 按 `user_version` 顺序迁移，当前 schema 版本为 `14`。迁移 13 为 `world_storylets` 新增 `scope TEXT NOT NULL DEFAULT '全局'` 列并建立索引 `idx_world_storylets_scope(world_id, status, scope)`，为 `world_state` 新增 `scene_state TEXT NOT NULL DEFAULT '{}'` 列，并移除旧场景手记表；迁移 14 新建 `world_summary_history` 表与索引 `idx_world_summary_history_turn`，记录每次固化前的 `global_recap` / `table_profile` 快照，并幂等清洗 `world_storylets` 存量脏 `scope`（剥离首尾空白与成对外层 `【】` / `[]`，剥空回落 `'全局'`，仅在结果变化时 UPDATE）。DDL 均带 PRAGMA 预检或 `IF NOT EXISTS`，重复执行保持幂等。
+系统使用单库多世界模式，所有业务表以 `world_id` 隔离，由 `src/storage/schema.py` 的 `MIGRATIONS` 按 `user_version` 顺序迁移，当前 schema 版本为 `15`。迁移 13 为 `world_storylets` 新增 `scope TEXT NOT NULL DEFAULT '全局'` 列并建立索引 `idx_world_storylets_scope(world_id, status, scope)`，为 `world_state` 新增 `scene_state TEXT NOT NULL DEFAULT '{}'` 列，并移除旧场景手记表；迁移 14 新建 `world_summary_history` 表与索引 `idx_world_summary_history_turn`，记录每次固化前的 `global_recap` / `table_profile` 快照，并幂等清洗 `world_storylets` 存量脏 `scope`（剥离首尾空白与成对外层 `【】` / `[]`，剥空回落 `'全局'`，仅在结果变化时 UPDATE）。DDL 均带 PRAGMA 预检或 `IF NOT EXISTS`，重复执行保持幂等。
 
 | 表名 | 职责 | 关键字段 |
 |---|---|---|
 | `world_state` | 世界全局状态与长期摘要 | `module_name`、`global_flags`、`global_recap`、`table_profile`、`scene_state`、`combat_runtime` |
 | `entities` | 调查员与 NPC 面板账本 | `type`、`hp`/`san`/`mp` 及上限、`attributes_and_skills`、`inventory`、`tags` |
+| `pending_summary_turns` | 可回档批次的前缀及待补摘要的保留轮次 | `turn_num`、`context_data`、`batch_end` |
 | `recent_turns` | 导演视角逐轮事件与可逆差异 | `turn_num`、`context_data`、`state_diff`、`solidified` |
 | `chat_history_all` | 完整对话冷备流水 | `role`、`content`、`created_at` |
 | `world_storylets` | 世界级动态剧情切片池 | `id`、`scope`、`title`、`when_cond`、`content`、`repeatable`、`status`、`source` |
@@ -36,6 +37,8 @@
 
 执行 `/rollback` 时，`Storage.undo_from(world_id, start_turn)` 在同一事务内先倒序逆转 `turn_num >= start_turn` 的 `state_diff`。再按 `id DESC` 重放 `storylet_history`，将 `world_storylets` 精确还原至目标轮次之前：`prev_row_json` 完整恢复含 `scope` 在内的整行，`prev_row_json` 为 `NULL` 的变更删除该行。随后恢复区间起点前的 `scene_state`，按 `world_summary_history` 区间语义取 `last_turn_num >= start_turn` 的最早快照恢复 `global_recap` 与 `table_profile` 并删除全部受影响快照，再删除对应轮次记录；之后由 `Memory.undo` 按 `turn_num >= start_turn` 物理剔除 `Mem0` 中对应的语义记忆点，`TraceStore.delete_since` 同步删除 `turn >= start_turn` 的调试 trace 文件。`undo_turn` 只匹配真正覆盖该轮的快照（`first_turn_num <= turn <= last_turn_num`）：无匹配（如 Turn 0 或未固化轮次）时不改摘要；若其后已有更新批次叠加则不修改 `world_state`、不删除快照，仅记 warning，避免破坏后续批次；仅当该轮属于最新覆盖批次时才恢复该批前值并只删除命中快照。同一固化批次中间执行 `undo_from` 仍会回到批前值。
 
+回档时，批内保留的轮次已经写入向量库。`undo_from` 将这些轮次的上下文暂存到 `pending_summary_turns`，保留其 `solidified` 标记。下一批固化时，前情提要和玩家侧写会补入这段上下文，即使它已移出近程窗口。向量库只接收新轮次。固化成功时，同一事务为这些轮次标记新的批尾。只有批尾仍可回档时才需要保留已覆盖的前缀，批尾移出窗口后即清理。
+
 `Memory.consolidate` 通过 `Storage.commit_consolidation` 在单事务内同时写入新摘要 / 侧写、固化前快照与 `recent_turns.solidified` 标记，三者原子一致。
 
 `apply_storylet_patches` 是切片池唯一写入口：支持 `add`、`update`、`consume`、`retire`，单事务执行并在写入前记录整行快照；`add` 受 `max_active`、`max_add` 与重名校验约束，`scope` 空串或缺失时回落 `'全局'`，`update` 的 `scope` 为空串、纯空白或仅空括号（`【】` / `[]`）时保留原值；`_strip_scope_brackets` 剥离首尾空白与成对外层 `【】` / `[]`，`_normalize_scope` 剥空后回落 `'全局'`，读写与 `list_storylets` / `search_storylets` 的分组过滤均在解码归一后匹配，兼容直插库的旧脏行。`update` 仅在 `repeatable` 为非 `None` 且非纯空白字符串时改写该列，模型传 `None` 或空串时保留既有可重复属性；正文按 `max_content_chars` 截断。`seed_storylets` 幂等克隆初始模板并写 `prev_row_json=NULL` 快照，使 Turn 0 回档可清空切片池。
@@ -53,7 +56,7 @@
 
 ## 全量存档与恢复
 
-`src/tools/world_save.py` 将单个世界导出至 `data/backups/<world_id>/<save_name>/`，包含 `meta.json`、`world.json`（SQLite 全表原始行，含 `world.scene_state`、带 `scope` 的 `world_storylets` 与 `world_summary_history`）、`rag.json`（`Mem0` 记忆点 ID、向量与 `payload`）与 `trace/` 目录；`meta.counts` 统计 `entities`、`turns`、`history` 与 `rag`。`restore_world` 支持改名恢复到新 `world_id`，同时改写 SQLite 与 `Mem0` 的世界隔离键；旧存档缺少 `world_summary_history` 键时按空列表静默兼容，`FakeMemoryBackend.import_rag` 兼容读取真实 `Mem0` 导出的 `payload` 结构以支撑离线回放。
+`src/tools/world_save.py` 将单个世界导出至 `data/backups/<world_id>/<save_name>/`，包含 `meta.json`、`world.json`（SQLite 全表原始行，含 `world.scene_state`、带 `scope` 的 `world_storylets`、`world_summary_history` 与 `pending_summary_turns`）、`rag.json`（`Mem0` 记忆点 ID、向量与 `payload`）与 `trace/` 目录；`meta.counts` 统计 `entities`、`turns`、`history` 与 `rag`。`restore_world` 支持改名恢复到新 `world_id`，同时改写 SQLite 与 `Mem0` 的世界隔离键；旧存档缺少 `world_summary_history` 键时按空列表静默兼容，`FakeMemoryBackend.import_rag` 兼容读取真实 `Mem0` 导出的 `payload` 结构以支撑离线回放。
 
 ## 失败模式与边界
 

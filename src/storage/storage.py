@@ -1050,11 +1050,32 @@ class Storage:
 
     def _prune_turns(self, conn: sqlite3.Connection, world_id: str) -> None:
         # 只保留最近 N 轮；被裁掉的轮次连同其 state_diff 一并删除，超出窗口即不可回档
+        row = conn.execute(
+            "SELECT turn_num FROM recent_turns WHERE world_id = ? "
+            "ORDER BY turn_num DESC LIMIT 1 OFFSET ?",
+            (world_id, self._turns_window),
+        ).fetchone()
+        if row is None:
+            return
+        cutoff = row["turn_num"]
+        # 批尾仍可回档时，保存移出窗口的批次前缀。只留摘要素材，不延长回档窗口。
         conn.execute(
-            "DELETE FROM recent_turns WHERE world_id = ? AND turn_num <= "
-            "(SELECT turn_num FROM recent_turns WHERE world_id = ? "
-            " ORDER BY turn_num DESC LIMIT 1 OFFSET ?)",
-            (world_id, world_id, self._turns_window),
+            "INSERT OR IGNORE INTO pending_summary_turns "
+            "(world_id, turn_num, context_data, batch_end) "
+            "SELECT t.world_id, t.turn_num, t.context_data, h.last_turn_num "
+            "FROM recent_turns t JOIN world_summary_history h ON h.world_id = t.world_id "
+            "AND t.turn_num BETWEEN h.first_turn_num AND h.last_turn_num "
+            "WHERE t.world_id = ? AND t.solidified = 1 AND t.turn_num <= ? "
+            "AND h.last_turn_num > ?",
+            (world_id, cutoff, cutoff),
+        )
+        conn.execute(
+            "DELETE FROM pending_summary_turns WHERE world_id = ? AND batch_end <= ?",
+            (world_id, cutoff),
+        )
+        conn.execute(
+            "DELETE FROM recent_turns WHERE world_id = ? AND turn_num <= ?",
+            (world_id, cutoff),
         )
 
     def get_turn(self, world_id: str, turn_num: int) -> Optional[dict]:
@@ -1085,8 +1106,10 @@ class Storage:
         with self._db.read() as conn:
             row = conn.execute(
                 "SELECT COALESCE(MAX(turn_num), 0) + 1 AS n "
-                "FROM recent_turns WHERE world_id = ?",
-                (world_id,),
+                "FROM (SELECT MAX(turn_num) AS turn_num FROM recent_turns WHERE world_id = ? "
+                "UNION ALL SELECT MAX(turn_num) FROM pending_summary_turns "
+                "WHERE world_id = ? AND batch_end IS NULL)",
+                (world_id, world_id),
             ).fetchone()
         return int(row["n"])
 
@@ -1125,6 +1148,19 @@ class Storage:
                 [world_id, *nums],
             )
         return cur.rowcount
+
+    def get_pending_summary_turns(self, world_id: str, before: int) -> List[dict]:
+        """读取已写入 RAG、但因批中回档尚未纳入摘要的前缀。"""
+        with self._db.read() as conn:
+            rows = conn.execute(
+                "SELECT turn_num, context_data FROM pending_summary_turns "
+                "WHERE world_id = ? AND batch_end IS NULL AND turn_num < ? ORDER BY turn_num",
+                (world_id, before),
+            ).fetchall()
+        return [
+            {"turn_num": r["turn_num"], "context_data": cjson.loads_or(r["context_data"])}
+            for r in rows
+        ]
 
     def commit_consolidation(
         self,
@@ -1173,6 +1209,11 @@ class Storage:
                 f"UPDATE recent_turns SET solidified = 1 WHERE world_id = ? "
                 f"AND turn_num IN ({placeholders})",
                 [world_id, *nums],
+            )
+            conn.execute(
+                f"UPDATE pending_summary_turns SET batch_end = ? WHERE world_id = ? "
+                f"AND turn_num IN ({placeholders})",
+                [max(nums), world_id, *nums],
             )
         return cur.rowcount
 
@@ -1259,6 +1300,11 @@ class Storage:
         exact_turn=True 用于 undo_turn：只匹配真正覆盖该轮的快照区间；若其后已有更新批次
         叠加则不修改摘要、不删除快照，仅记 warning，避免破坏后续批次。
         """
+        conn.execute(
+            "DELETE FROM pending_summary_turns WHERE world_id = ? AND turn_num "
+            + ("= ?" if exact_turn else ">= ?"),
+            (world_id, from_turn),
+        )
         if exact_turn:
             rows = conn.execute(
                 "SELECT * FROM world_summary_history "
@@ -1302,6 +1348,18 @@ class Storage:
         if not rows:
             return
         earliest = rows[0]
+        conn.execute(
+            "UPDATE pending_summary_turns SET batch_end = NULL "
+            "WHERE world_id = ? AND batch_end >= ?",
+            (world_id, from_turn),
+        )
+        # 已保留的向量仍有效。只暂存被整批回退的前缀，不重置 solidified。
+        conn.execute(
+            "INSERT OR IGNORE INTO pending_summary_turns (world_id, turn_num, context_data) "
+            "SELECT world_id, turn_num, context_data FROM recent_turns "
+            "WHERE world_id = ? AND turn_num >= ? AND turn_num < ? AND solidified = 1",
+            (world_id, earliest["first_turn_num"], from_turn),
+        )
         conn.execute(
             "UPDATE world_state SET global_recap = ?, table_profile = ? "
             "WHERE world_id = ?",
@@ -1454,6 +1512,10 @@ class Storage:
                 "SELECT * FROM storylet_history WHERE world_id = ? ORDER BY id",
                 (world_id,),
             ).fetchall()
+            pending = conn.execute(
+                "SELECT * FROM pending_summary_turns WHERE world_id = ? ORDER BY turn_num",
+                (world_id,),
+            ).fetchall()
             summary_history = conn.execute(
                 "SELECT * FROM world_summary_history WHERE world_id = ? ORDER BY id",
                 (world_id,),
@@ -1466,6 +1528,7 @@ class Storage:
             "world_storylets": [dict(r) for r in storylets],
             "storylet_history": [dict(r) for r in storylet_history],
             "world_summary_history": [dict(r) for r in summary_history],
+            "pending_summary_turns": [dict(r) for r in pending],
         }
 
     def import_world(self, data: dict, world_id: str) -> None:
@@ -1603,6 +1666,12 @@ class Storage:
                         sh.get("prev_row_json"),
                     ],
                 )
+            conn.executemany(
+                "INSERT INTO pending_summary_turns "
+                "(world_id, turn_num, context_data, batch_end) VALUES (?, ?, ?, ?)",
+                [(world_id, t["turn_num"], t["context_data"], t.get("batch_end"))
+                 for t in data.get("pending_summary_turns") or []],
+            )
             # 摘要快照：id 不保留（重新自增），按原 id 顺序插入以保回档先后
             smcols = [
                 "world_id", "first_turn_num", "last_turn_num",
