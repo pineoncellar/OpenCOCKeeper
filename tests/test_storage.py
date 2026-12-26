@@ -288,7 +288,7 @@ def test_migration_13_drops_scene_notes_and_adds_scene_state(tmp_path):
     db.migrate(MIGRATIONS[:12])
     assert db.user_version() == 12
     s = Storage(db=db)
-    assert db.user_version() == 14
+    assert db.user_version() == len(MIGRATIONS)
     conn = db.connect()
     tables = {
         r[0] for r in conn.execute(
@@ -311,14 +311,24 @@ def test_migration_13_drops_scene_notes_and_adds_scene_state(tmp_path):
     assert s.get_scene_state(wid) == {}
 
 
+def test_migration_15_adds_pending_summary_turns(tmp_path):
+    db = Database(tmp_path / "v14.db")
+    db.migrate(MIGRATIONS[:14])
+    assert db.user_version() == 14
+    storage = Storage(db=db)
+    assert db.user_version() == 15
+    assert storage.get_pending_summary_turns("missing", 1) == []
+    assert db.migrate(MIGRATIONS) == len(MIGRATIONS)
+
+
 def test_migration_14_adds_world_summary_history_and_idempotent(tmp_path):
     """迁移 14：13 版旧库升级建摘要快照表与索引，重复 migrate 保持幂等。"""
     db = Database(tmp_path / "v13.db")
     db.migrate(MIGRATIONS[:13])
     assert db.user_version() == 13
     Storage(db=db)
-    assert db.user_version() == 14
-    assert db.migrate(MIGRATIONS) == 14
+    assert db.user_version() == len(MIGRATIONS)
+    assert db.migrate(MIGRATIONS) == len(MIGRATIONS)
     conn = db.connect()
     tables = {
         r[0] for r in conn.execute(
