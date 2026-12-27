@@ -167,8 +167,11 @@ class Memory:
         # 任一失败立即抛 MemoryOperationError，此时未写 RAG / 未写 SQLite / 未标记进度，
         # 整批可干净重试
         events = await self._extract_events(turns, world_id=world_id)  # 微观：提炼原子事件
-        new_recap = await self._compose_recap(world_id, events)  # 宏观：生成前情提要
-        new_profile = await self._compose_table_profile(world_id, turns)  # 风格：平滑刷新侧写
+        # 批中回档会撤销整批摘要，但保留前半批向量。补齐两条摘要输入，不再提炼或写向量。
+        pending = self._storage.get_pending_summary_turns(world_id, before=turn_nums[0])
+        recap_events = [{"text": _render_turn(t)} for t in pending] + events
+        new_recap = await self._compose_recap(world_id, recap_events)
+        new_profile = await self._compose_table_profile(world_id, pending + turns)
 
         # 状态：副作用写入——先写 RAG 原子事件，再单事务落库摘要快照与固化进度
         batch_location = _first_location(turns)
@@ -180,7 +183,7 @@ class Memory:
         )
         self._storage.commit_consolidation(
             world_id,
-            turn_nums,
+            [t["turn_num"] for t in pending] + turn_nums,
             global_recap=new_recap,
             table_profile=new_profile,
         )

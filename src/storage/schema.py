@@ -11,7 +11,8 @@
              迁移 13 移除 scene_notes 旧表，为 world_storylets 补 scope 分组列、
              为 world_state 补 scene_state 当前时空坐标列；
              迁移 14 新增 world_summary_history 摘要快照表，供回档精确恢复
-             global_recap 与 table_profile，并幂等清洗 world_storylets 存量脏 scope
+             global_recap 与 table_profile，并幂等清洗 world_storylets 存量脏 scope；
+             迁移 15 新增 pending_summary_turns，供批中回档后补全摘要与侧写
 """
 
 from __future__ import annotations
@@ -218,6 +219,22 @@ def _clean_migrated_scope(raw: object) -> str:
     return text or "全局"
 
 
+def _migrate_pending_summary_turns(conn: sqlite3.Connection) -> None:
+    """保留已经写入 RAG 的批次前缀，直至下一批摘要提交。"""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS pending_summary_turns (
+            world_id     TEXT NOT NULL,
+            turn_num     INTEGER NOT NULL,
+            context_data TEXT NOT NULL,
+            batch_end    INTEGER,
+            PRIMARY KEY (world_id, turn_num),
+            FOREIGN KEY (world_id) REFERENCES world_state(world_id) ON DELETE CASCADE
+        )
+        """
+    )
+
+
 def _migrate_world_summary_history(conn: sqlite3.Connection) -> None:
     """建 world_summary_history 快照表与索引，并幂等清洗存量脏 scope。
 
@@ -380,4 +397,6 @@ MIGRATIONS: list[Migration] = [
     # 迁移 14：world_summary_history 摘要快照表，供回档恢复 global_recap 与 table_profile
     # （callable，内部 CREATE IF NOT EXISTS，见文件上方 _migrate_world_summary_history）
     _migrate_world_summary_history,
+    # 迁移 15：批中回档保留的轮次只补摘要和侧写。
+    _migrate_pending_summary_turns,
 ]
