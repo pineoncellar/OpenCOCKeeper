@@ -110,16 +110,38 @@ async def ws_game(request: web.Request) -> web.WebSocketResponse:
     )
     logger.info("Web 玩家接入 session=%s", session_id)
 
+    # 状态：入站队列解耦读循环与消息处理，长回合不再阻塞 WS 心跳应答
+    inbound_queue: asyncio.Queue = asyncio.Queue()
+
+    async def _consume_inbound() -> None:
+        """单连接串行消费入站帧：严格 FIFO，单条异常不中断循环。"""
+        while True:
+            raw = await inbound_queue.get()
+            try:
+                await adapter.handle_inbound(raw)
+            except Exception as e:  # noqa: BLE001  单条消息失败不中断连接
+                logger.error(f"Web 消息处理异常: {e}", exc_info=True)
+            if adapter._quit:
+                # 状态：/quit 处理后主动关闭连接并退出消费循环
+                if not ws.closed:
+                    await ws.close()
+                break
+
+    consumer = asyncio.create_task(_consume_inbound())
+
     try:
         async for msg in ws:
             if msg.type == WSMsgType.TEXT:
-                try:
-                    await adapter.handle_inbound(msg.data)
-                except Exception as e:  # noqa: BLE001  单条消息失败不中断连接
-                    logger.error(f"Web 消息处理异常: {e}", exc_info=True)
+                inbound_queue.put_nowait(msg.data)
             elif msg.type == WSMsgType.ERROR:
                 break
     finally:
+        if not consumer.done():
+            consumer.cancel()
+            try:
+                await consumer
+            except asyncio.CancelledError:
+                pass
         _active_ws.discard(ws)
         adapter.close_connection()
         logger.info("Web 玩家断开 session=%s", session_id)

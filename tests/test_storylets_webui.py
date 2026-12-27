@@ -8,8 +8,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+
+from aiohttp.test_utils import TestClient, TestServer
 
 from src.eval.harness import (
     GoldenScenario,
@@ -179,6 +182,78 @@ def test_server_registers_storylets_route(storage):
         getattr(route.resource, "canonical", "") for route in app.router.routes()
     }
     assert "/api/worlds/{id}/storylets" in canonical_paths
+
+
+# ====================================================================
+# WebSocket 入站消费回归
+# ====================================================================
+
+
+async def test_ws_game_responds_to_ping_during_slow_turn(storage, monkeypatch):
+    """慢回合处理期间 WS 读循环仍应答客户端 PING，不因无 PONG 断连。"""
+    from src.adapter.web.adapter import WebAdapter
+
+    async def _slow_handle(self, raw):
+        # 状态：模拟长 LLM 回合，0.35s 内持续处理不返回
+        text = json.loads(raw)["text"]
+        await asyncio.sleep(0.35)
+        await self._ws.send_json({"type": "system_message", "text": f"慢回合完成 {text}"})
+
+    monkeypatch.setattr(WebAdapter, "handle_inbound", _slow_handle)
+    app = create_app(storage=storage)
+    async with TestClient(TestServer(app)) as client:
+        ws = await client.ws_connect(
+            "/ws/game?session_id=test_ping_slow",
+            autoping=True,
+            heartbeat=0.1,
+        )
+        hello = await asyncio.wait_for(ws.receive_json(), timeout=3)
+        assert hello["type"] == "session_info"
+
+        # 状态：0.35s 慢回合期间客户端每 0.1s 发 PING，服务端须即时回 PONG
+        await ws.send_json({"type": "player_input", "text": "慢查询"})
+        reply = await asyncio.wait_for(ws.receive_json(), timeout=3)
+        assert reply["type"] == "system_message"
+        assert reply["text"] == "慢回合完成 慢查询"
+        assert not ws.closed
+        await ws.close()
+
+
+async def test_ws_game_processes_messages_strictly_fifo(storage, monkeypatch):
+    """入站帧由单消费任务严格 FIFO 串行处理，慢消息先完且不重叠执行。"""
+    from src.adapter.web.adapter import WebAdapter
+
+    events: list = []
+
+    async def _record_handle(self, raw):
+        text = json.loads(raw)["text"]
+        events.append(("start", text))
+        # 状态：首条消息故意慢于第二条，验证消费严格 FIFO 且无并发重叠
+        await asyncio.sleep(0.15 if text == "first" else 0.01)
+        events.append(("end", text))
+        await self._ws.send_json({"type": "system_message", "text": f"done {text}"})
+
+    monkeypatch.setattr(WebAdapter, "handle_inbound", _record_handle)
+    app = create_app(storage=storage)
+    async with TestClient(TestServer(app)) as client:
+        ws = await client.ws_connect("/ws/game?session_id=test_fifo")
+        hello = await asyncio.wait_for(ws.receive_json(), timeout=3)
+        assert hello["type"] == "session_info"
+
+        await ws.send_json({"type": "player_input", "text": "first"})
+        await ws.send_json({"type": "player_input", "text": "second"})
+
+        first = await asyncio.wait_for(ws.receive_json(), timeout=3)
+        second = await asyncio.wait_for(ws.receive_json(), timeout=3)
+        assert first["text"] == "done first"
+        assert second["text"] == "done second"
+        assert events == [
+            ("start", "first"),
+            ("end", "first"),
+            ("start", "second"),
+            ("end", "second"),
+        ]
+        await ws.close()
 
 
 # ====================================================================
