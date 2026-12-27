@@ -163,6 +163,7 @@ def _now() -> str:
 def make_llm_request_event(
     tier: str, messages: list, tools: Optional[list],
     world_id: str = "", turn_num: int = 0,
+    agent: str = "",
 ) -> TraceEvent:
     """构造 LLM 请求事件：记录完整 messages 与 tools 清单。"""
     return TraceEvent(
@@ -176,14 +177,22 @@ def make_llm_request_event(
             "tool_names": [t.get("function", {}).get("name", "") for t in tools]
             if tools else None,
         },
+        agent=agent,
     )
 
 
 def make_llm_response_event(
     result, tier: str,
     world_id: str = "", turn_num: int = 0,
+    *, duration_ms: Optional[int] = None, agent: str = "",
 ) -> TraceEvent:
     """构造 LLM 响应事件：记录响应摘要与 tool_calls。"""
+    # 状态：耗时优先取调用方传入值，否则回退 LLMResult 自带的 duration_ms
+    resolved_duration = (
+        int(duration_ms) if duration_ms is not None
+        else int(getattr(result, "duration_ms", 0) or 0)
+    )
+    raw_usage = getattr(result, "usage", None)
     return TraceEvent(
         timestamp=_now(),
         event_type="llm_response",
@@ -196,13 +205,18 @@ def make_llm_response_event(
             "reasoning_content": result.reasoning_content,  # 状态：推理模式思考字段（可复盘）
             "tool_calls": result.tool_calls,
             "error": result.error,
+            "model": getattr(result, "model_name", "") or "",
+            "duration_ms": resolved_duration,
+            "usage": raw_usage if isinstance(raw_usage, dict) else None,
         },
+        agent=agent,
     )
 
 
 def make_tool_call_event(
     name: str, arguments: dict,
     world_id: str = "", turn_num: int = 0,
+    agent: str = "",
 ) -> TraceEvent:
     """构造工具调用事件：记录工具名与参数。"""
     return TraceEvent(
@@ -211,12 +225,14 @@ def make_tool_call_event(
         world_id=world_id,
         turn_num=turn_num,
         data={"name": name, "arguments": arguments},
+        agent=agent,
     )
 
 
 def make_tool_result_event(
     name: str, result: dict,
     world_id: str = "", turn_num: int = 0,
+    agent: str = "",
 ) -> TraceEvent:
     """构造工具返回事件：记录执行结果摘要。"""
     return TraceEvent(
@@ -225,12 +241,14 @@ def make_tool_result_event(
         world_id=world_id,
         turn_num=turn_num,
         data={"name": name, "ok": result.get("ok"), "result": result},
+        agent=agent,
     )
 
 
 def make_converge_event(
     reason: str, tool_calls_count: int,
     world_id: str = "", turn_num: int = 0,
+    agent: str = "",
 ) -> TraceEvent:
     """构造收敛事件：记录收敛原因与工具调用总数。"""
     return TraceEvent(
@@ -239,6 +257,7 @@ def make_converge_event(
         world_id=world_id,
         turn_num=turn_num,
         data={"reason": reason, "tool_calls_count": tool_calls_count},
+        agent=agent,
     )
 
 
@@ -259,6 +278,7 @@ def make_player_input_event(
 def make_directive_event(
     directive: str,
     world_id: str = "", turn_num: int = 0,
+    agent: str = "director",
 ) -> TraceEvent:
     """构造导演手记事件：记录 Director 交卷提取的叙事决策大纲（Markdown 自由文本）。"""
     return TraceEvent(
@@ -267,6 +287,7 @@ def make_directive_event(
         world_id=world_id,
         turn_num=turn_num,
         data={"directive": directive},
+        agent=agent,
     )
 
 

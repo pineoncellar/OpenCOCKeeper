@@ -396,13 +396,35 @@ class TraceViewer {
         this.chainNodes.push(node);
     }
 
+    // 状态：LLM 观测摘要——耗时与 token 用量（含缓存命中），无数据返回空串
+    _formatLlmMeta(data) {
+        const parts = [];
+        const duration = Number(data.duration_ms || 0);
+        if (duration > 0) parts.push(`${duration}ms`);
+        const usage = data.usage;
+        if (usage && typeof usage === 'object') {
+            const promptTokens = Number(usage.prompt_tokens || 0);
+            const completionTokens = Number(usage.completion_tokens || 0);
+            if (usage.prompt_tokens != null || usage.completion_tokens != null) {
+                parts.push(`in ${promptTokens} / out ${completionTokens}`);
+            }
+            const details = usage.prompt_tokens_details;
+            const cached = (details && typeof details === 'object' && details.cached_tokens != null)
+                ? details.cached_tokens
+                : usage.prompt_cache_hit_tokens;
+            if (cached != null) parts.push(`cached ${Number(cached) || 0}`);
+        }
+        return parts.join(' · ');
+    }
+
     _renderLLMRequest(event) {
         const data = event.data || {};
         const node = document.createElement('div');
         node.className = 'chain-node llm-request';
         const tools = data.tool_names && data.tool_names.length
             ? data.tool_names.join(', ') : '无';
-        node.innerHTML = `LLM 请求 tier=${data.tier} tools=${tools}` +
+        const agentPrefix = event.agent ? `[${this._escapeHtml(event.agent)}] ` : '';
+        node.innerHTML = `${agentPrefix}LLM 请求 tier=${data.tier} tools=${tools}` +
             `<span class="chain-expand">展开提示词</span>`;
         // 状态：点击展开最终组装的完整 messages（调试图）
         this._attachExpand(node, '.chain-expand', '提示词', this._formatMessages(data.messages));
@@ -415,32 +437,43 @@ class TraceViewer {
         if (data.tool_calls && data.tool_calls.length > 0) {
             // 状态：中间步（ReAct 思考 + 工具调用）——tool_call 事件单独渲染，
             // 思考正文在此呈现，形成"先思考后行动"的阅读链（SSE 逐步推送下实时可见）
-            this._renderThought(data);
+            this._renderThought(data, event);
             return;
         }
         if (data.content) {
             // 状态：普通文本响应（非工具调用）——可展开查看原始输出全文
             const node = document.createElement('div');
             node.className = 'chain-node llm-response';
-            node.innerHTML = `<span class="chain-tag">LLM 响应</span>` +
-                `<span class="chain-expand">展开输出</span>`;
+            const agentPrefix = event.agent ? `[${this._escapeHtml(event.agent)}] ` : '';
+            const meta = this._formatLlmMeta(data);
+            const metaHtml = meta
+                ? `<span class="llm-meta">${this._escapeHtml(meta)}</span>` : '';
+            node.innerHTML = `<span class="chain-tag">${agentPrefix}LLM 响应</span>` +
+                metaHtml + `<span class="chain-expand">展开输出</span>`;
             this._attachExpand(node, '.chain-expand', '输出', data.content);
             this.chainEl.appendChild(node);
             this.chainNodes.push(node);
         }
     }
 
-    _renderThought(data) {
+    _renderThought(data, event) {
         // 思考正文：优先 content（模型主动输出的思考摘要），缺失退到 reasoning_content（推理链）
         const thought = data.content || '';
         const reasoning = data.reasoning_content || '';
-        if (!thought && !reasoning) return;
+        // 状态：耗时与 token 用量独立于思考正文，纯工具调用步（无思考正文）也须可见
+        const meta = this._formatLlmMeta(data);
+        if (!thought && !reasoning && !meta) return;
         const node = document.createElement('div');
         node.className = 'chain-node thought';
         const tag = document.createElement('span');
         tag.className = 'chain-tag';
-        tag.textContent = '思考';
+        const agentPrefix = (event && event.agent) ? `[${event.agent}] ` : '';
+        tag.textContent = `${agentPrefix}${thought || reasoning ? '思考' : 'LLM 响应'}`;
         node.appendChild(tag);
+        if (meta) {
+            node.insertAdjacentHTML('beforeend',
+                `<span class="llm-meta">${this._escapeHtml(meta)}</span>`);
+        }
         // 思考摘要直接展示
         if (thought) {
             const text = document.createElement('div');

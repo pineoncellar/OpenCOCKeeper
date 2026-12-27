@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import inspect
+import time
 from typing import Any, List, Optional
 
 from src.core.config import get_settings
@@ -274,17 +275,23 @@ class Narrator:
         await get_trace_bus().publish(make_llm_request_event(
             self._tier, messages, None,
             world_id=world_id, turn_num=getattr(directive, "turn_num", 0),
+            agent="narrator",
         ))
         llm = self._resolve_llm()
+        # 状态：按单调时钟计时演播往返（失败路径同样记录）
+        started_at = time.monotonic()
         result = await llm(
             self._tier, messages,
             temperature=self._temperature,
             world_id=world_id, turn_num=getattr(directive, "turn_num", 0),
         )
+        elapsed_ms = max(0, int((time.monotonic() - started_at) * 1000))
         # 状态：发布 LLM 响应事件到 TraceBus（含全文与 tool_calls），补全叙事 Agent 输入→输出链
         await get_trace_bus().publish(make_llm_response_event(
             result, self._tier,
             world_id=world_id, turn_num=getattr(directive, "turn_num", 0),
+            duration_ms=getattr(result, "duration_ms", 0) or elapsed_ms,
+            agent="narrator",
         ))
         if not result.is_ok:
             raise NarratorError(

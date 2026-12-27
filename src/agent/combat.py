@@ -867,6 +867,7 @@ async def run_combat_turn(
             settings.get("context.combat.max_iterations", DEFAULT_MAX_ITERATIONS)
         ),
         stop_tool_name=PRESENT_COMBAT_NAME,
+        agent="combat",
     )
     fallback = (result.final.text or "").strip() if result.final.is_ok else ""
     if not fallback and not result.converged:

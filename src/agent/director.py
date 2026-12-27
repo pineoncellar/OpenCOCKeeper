@@ -140,6 +140,7 @@ class Director:
             turn_num=turn,
             temperature=self._temperature,
             stop_tool_name=PRESENT_DIRECTIVE_NAME,
+            agent="director",
         )
         # 状态：LLM 失败或触顶未收敛 → 回合失败，抛错由上层处理
         if not result.final.is_ok:
@@ -195,7 +196,7 @@ class Director:
         )
         # 状态：发布导演手记事件到 TraceBus，供 WebUI 双 Agent 对比区实时渲染
         await get_trace_bus().publish(make_directive_event(
-            narrative, world_id=world_id, turn_num=turn,
+            narrative, world_id=world_id, turn_num=turn, agent="director",
         ))
         # 状态：本轮若调用了 start_combat，程序生成战斗开场公告（分界线 + 先攻顺序），
         # 透传 Narrator 在演播末尾正式宣告战斗开始

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from dataclasses import dataclass, field
 from typing import AsyncGenerator, Dict, Optional
 
@@ -50,6 +51,8 @@ class LLMResult:
     success: bool = True             # 是否成功
     error: str | None = None         # 错误信息
     tool_calls: list[dict] | None = None  # Function Calling 返回的工具调用意图
+    duration_ms: int = 0             # 本次调用总耗时（毫秒，含重试等待）
+    usage: dict | None = None        # 提供方返回的 token 用量（含缓存命中明细）
 
     @property
     def is_ok(self) -> bool:
@@ -70,6 +73,11 @@ class LLMResult:
 # ====================================================================
 # 内部工具
 # ====================================================================
+
+
+def _elapsed_ms(started_at: float) -> int:
+    """计算自 started_at 起的毫秒耗时，非负兜底。"""
+    return max(0, int((time.monotonic() - started_at) * 1000))
 
 
 def _build_api_url(base_url: str) -> str:
@@ -198,12 +206,15 @@ async def call_llm(
     返回:
         LLMResult 对象（含 text + tier + model_name + messages + success + error）
     """
+    # 状态：起始时刻先于配置读取与重试循环，失败路径同样产出耗时
+    started_at = time.monotonic()
     try:
         model_config, provider_config = _get_tier_config(tier)
     except (ConfigError, ValueError) as e:
         logger.error(f"call_llm: 配置错误 (tier={tier}): {e}")
         return LLMResult(text=None, tier=tier, model_name="", messages=messages,
-                         success=False, error=str(e))
+                         success=False, error=str(e),
+                         duration_ms=_elapsed_ms(started_at))
 
     # 状态：请求/响应的结构化 trace 事件由上层（run_tool_loop / Narrator）发布，
     # 本层不写独立文本日志，避免与结构化 trace 重复
@@ -247,7 +258,8 @@ async def call_llm(
                         return LLMResult(text=None, tier=tier,
                                          model_name=model_config["model_name"],
                                          messages=messages, success=False,
-                                         error=f"HTTP {resp.status}")
+                                         error=f"HTTP {resp.status}",
+                                         duration_ms=_elapsed_ms(started_at))
 
                     # 状态：流式聚合 content / reasoning_content / tool_calls 增量，
                     # 语义与原先一次性 JSON 响应完全等价，底层全程走 SSE 流，
@@ -256,6 +268,7 @@ async def call_llm(
                     reasoning_parts: list[str] = []
                     tool_call_acc: dict[int, dict] = {}
                     received = False  # 状态：是否已开始产出；仅用于 debug 提示
+                    usage: dict | None = None  # 状态：每次尝试独立收集 usage，避免残留上一轮
                     async for raw_line in resp.content:
                         line = raw_line.decode("utf-8", errors="replace").strip()
                         if not line or line.startswith(":"):
@@ -268,6 +281,9 @@ async def call_llm(
                             chunk = json.loads(line[6:])
                         except json.JSONDecodeError:
                             continue
+                        # 状态：usage 随末帧下发且 choices 为空，须在跳过空 choices 前捕获
+                        if isinstance(chunk.get("usage"), dict):
+                            usage = chunk["usage"]
                         choices = chunk.get("choices") or []
                         if not choices:
                             continue  # 状态：非标准 SSE 块（如 usage 事件）带空 choices，无内容跳过
@@ -302,7 +318,9 @@ async def call_llm(
                         return LLMResult(text=None, tier=tier,
                                          model_name=model_config["model_name"],
                                          messages=messages, success=False,
-                                         error="空 choices")
+                                         error="空 choices",
+                                         duration_ms=_elapsed_ms(started_at),
+                                         usage=usage)
 
                     tool_calls = None
                     if tool_call_acc:
@@ -334,6 +352,8 @@ async def call_llm(
                                 f"（reasoning {len(reasoning)} 字符，疑似 max_tokens 截断）"
                             ),
                             reasoning_content=reasoning,
+                            duration_ms=_elapsed_ms(started_at),
+                            usage=usage,
                         )
 
                     # 状态：无正文（纯 tool_calls 中间态）时 text 置 None，与一次性 JSON 语义一致
@@ -341,7 +361,9 @@ async def call_llm(
                                      model_name=model_config["model_name"],
                                      messages=messages, success=True,
                                      tool_calls=tool_calls,
-                                     reasoning_content=reasoning)
+                                     reasoning_content=reasoning,
+                                     duration_ms=_elapsed_ms(started_at),
+                                     usage=usage)
 
         except asyncio.TimeoutError:
             last_error = f"超时 ({timeout}s)"
@@ -366,11 +388,13 @@ async def call_llm(
         except Exception as e:
             logger.error(f"LLM 未知错误 (tier={tier}): {e}")
             return LLMResult(text=None, tier=tier, model_name=model_config["model_name"],
-                             messages=messages, success=False, error=str(e))
+                             messages=messages, success=False, error=str(e),
+                             duration_ms=_elapsed_ms(started_at))
 
     logger.error(f"LLM 最终失败 (tier={tier}): {last_error}")
     return LLMResult(text=None, tier=tier, model_name=model_config["model_name"],
-                     messages=messages, success=False, error=last_error)
+                     messages=messages, success=False, error=last_error,
+                     duration_ms=_elapsed_ms(started_at))
 
 
 async def call_llm_stream(

@@ -332,6 +332,23 @@ def test_trace_viewer_renders_storylets_events():
         assert token in source, f"trace_viewer.js 缺少事件渲染标记: {token}"
 
 
+def test_trace_viewer_renders_llm_observability_meta():
+    """LLM 响应渲染耗时与 token 用量（含缓存命中），请求头带 agent 前缀。"""
+    source = (PROJECT_ROOT / "webui/js/components/trace_viewer.js").read_text(
+        encoding="utf-8"
+    )
+    for token in (
+        "_formatLlmMeta",
+        "duration_ms",
+        "usage",
+        "prompt_tokens_details",
+        "cached_tokens",
+        "prompt_cache_hit_tokens",
+        "event.agent",
+    ):
+        assert token in source, f"trace_viewer.js 缺少 LLM 观测渲染标记: {token}"
+
+
 def test_storylets_styles_present():
     source = (PROJECT_ROOT / "webui/css/style.css").read_text(encoding="utf-8")
     for token in (

@@ -1627,6 +1627,14 @@ html, body {
     font-weight: 600;
 }
 
+/* 状态：LLM 观测徽标——耗时与 token 用量，与 chain-tag / chain-expand 拉开间距 */
+.chain-node .llm-meta {
+    margin-left: 8px;
+    font-size: 11px;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+}
+
 .chain-node.storylets-opened {
     background: var(--bg-secondary);
     border-left: 3px solid var(--accent-green);

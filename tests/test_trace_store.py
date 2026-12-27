@@ -284,3 +284,38 @@ def test_storylets_opened_and_routed_events_roundtrip(store):
     assert routed.data["matched_ids"] == ["s_legacy"]
     assert routed.data["scanned_count"] == 4
     assert routed.data["duration_ms"] == 7
+
+
+# ====================================================================
+# LLM 观测字段（agent / model / duration_ms / usage）落盘回读
+# ====================================================================
+
+
+def test_llm_events_roundtrip_agent_model_duration_usage(store):
+    """llm_request / llm_response 持久化并回读 agent、model、duration_ms 与 usage。"""
+    from src.llm.client import LLMResult
+    from src.webui.trace_engine import make_llm_response_event
+
+    store.append(make_llm_request_event(
+        "smart", [{"role": "user", "content": "hi"}], None,
+        world_id="world_obs", turn_num=1, agent="director",
+    ))
+    result = LLMResult(
+        text="ok", tier="smart", model_name="fake-smart", messages=[],
+        duration_ms=42,
+        usage={
+            "prompt_tokens": 10, "completion_tokens": 2,
+            "prompt_tokens_details": {"cached_tokens": 3},
+        },
+    )
+    store.append(make_llm_response_event(
+        result, "smart", world_id="world_obs", turn_num=1, agent="director",
+    ))
+    events = store.load_turn("world_obs", 1)
+    assert [e.event_type for e in events] == ["llm_request", "llm_response"]
+    req, resp = events
+    assert req.agent == "director"
+    assert resp.agent == "director"
+    assert resp.data["model"] == "fake-smart"
+    assert resp.data["duration_ms"] == 42
+    assert resp.data["usage"]["prompt_tokens_details"]["cached_tokens"] == 3

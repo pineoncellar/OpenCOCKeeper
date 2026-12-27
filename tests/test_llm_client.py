@@ -140,6 +140,18 @@ async def mock_llm_server(monkeypatch):
                         {"choices": [{"delta": {"content": piece}}]}
                     ) + "\n\n").encode()
                 )
+        # 状态：末帧不带 choices、只带 usage（对齐 OpenAI/DeepSeek 实际下发方式）
+        await resp.write(
+            ("data: " + json.dumps({
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 12,
+                    "completion_tokens": 5,
+                    "total_tokens": 17,
+                    "prompt_tokens_details": {"cached_tokens": 4},
+                },
+            }) + "\n\n").encode()
+        )
         await resp.write(b"data: [DONE]\n\n")
         return resp
 
@@ -172,6 +184,17 @@ async def test_call_llm_success_via_mock(mock_llm_server):
     assert result.text == "OK-PAYLOAD"
     assert result.tier == "standard"
     assert result.model_name == "fake-model"
+
+
+async def test_call_llm_captures_usage_and_duration(mock_llm_server):
+    """usage 随空 choices 末帧下发：须先于 choices 判空捕获，并记录耗时。"""
+    result = await call_llm("standard", [{"role": "user", "content": "hi"}])
+    assert result.is_ok
+    assert result.duration_ms >= 0
+    assert result.usage is not None
+    assert result.usage["prompt_tokens"] == 12
+    assert result.usage["completion_tokens"] == 5
+    assert result.usage["prompt_tokens_details"]["cached_tokens"] == 4
 
 
 @pytest.mark.real_llm

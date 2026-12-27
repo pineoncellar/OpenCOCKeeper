@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
@@ -130,6 +131,8 @@ class ToolRunner:
         fn = self._funcs.get(name)
         if fn is None:
             return {"ok": False, "error": f"未知工具: {name}"}
+        # 状态：agent 仅用于 trace 事件归属，先于 merged.update 弹出，避免注入工具参数
+        agent = str(inject.pop("agent", "") or "")
         merged: dict = dict(arguments or {})
         merged.update(inject)
         # 状态：world_id / turn_num 提前取出，供 per-world trace 与 TraceBus 使用
@@ -139,19 +142,26 @@ class ToolRunner:
         logger.info("工具调用 name=%s %s", name, _brief_args(arguments))
         # 状态：发布 tool_call 事件到 TraceBus（含完整参数，供 WebUI SSE 实时消费）
         bus = get_trace_bus()
-        await bus.publish(make_tool_call_event(name, arguments, world_id=w_id, turn_num=t_num))
+        await bus.publish(make_tool_call_event(
+            name, arguments, world_id=w_id, turn_num=t_num, agent=agent,
+        ))
         try:
             result = fn(**merged)
             if inspect.isawaitable(result):  # 状态：异步工具 await
                 result = await result
         except Exception as e:  # noqa: BLE001  单工具失败不阻断闭环，回填错误镜像让模型自纠
             logger.warning(f"工具执行失败 name={name}: {e}")
-            await bus.publish(make_tool_result_event(name, {"ok": False, "error": str(e)}, world_id=w_id, turn_num=t_num))
+            await bus.publish(make_tool_result_event(
+                name, {"ok": False, "error": str(e)},
+                world_id=w_id, turn_num=t_num, agent=agent,
+            ))
             return {"ok": False, "error": str(e)}
         if not isinstance(result, dict):
             result = {"ok": True, "result": result}
         # 状态：发布 tool_result 事件到 TraceBus
-        await bus.publish(make_tool_result_event(name, result, world_id=w_id, turn_num=t_num))
+        await bus.publish(make_tool_result_event(
+            name, result, world_id=w_id, turn_num=t_num, agent=agent,
+        ))
         # 状态：抽出 state_diff，落库/回档数据不进模型上下文
         diff = result.pop("state_diff", None)
         if diff:
@@ -629,6 +639,7 @@ async def run_tool_loop(
     temperature: Optional[float] = None,
     stop_tool_name: Optional[str] = None,
     hint_after: int = CONVERGE_HINT_AFTER,
+    agent: str = "",
 ) -> ToolLoopResult:
     """执行 Function Calling 闭环，返回收敛后的最终 LLMResult 与工具调用记录。
 
@@ -663,14 +674,19 @@ async def run_tool_loop(
         bus = get_trace_bus()
         await bus.publish(make_llm_request_event(
             tier, current, tools,
-            world_id=world_id, turn_num=turn_num,
+            world_id=world_id, turn_num=turn_num, agent=agent,
         ))
+        # 状态：按单调时钟计时一次 LLM 往返（失败路径同样记录）
+        started_at = time.monotonic()
         result = await llm(tier, current, tools=tools, temperature=temperature,
                            world_id=world_id, turn_num=turn_num)
+        elapsed_ms = max(0, int((time.monotonic() - started_at) * 1000))
         # 状态：发布 llm_response 事件到 TraceBus
         await bus.publish(make_llm_response_event(
             result, tier,
             world_id=world_id, turn_num=turn_num,
+            duration_ms=getattr(result, "duration_ms", 0) or elapsed_ms,
+            agent=agent,
         ))
         if not result.is_ok:
             return ToolLoopResult(
@@ -684,7 +700,7 @@ async def run_tool_loop(
             )
             await bus.publish(make_converge_event(
                 "模型收敛，不再调用工具", len(executed),
-                world_id=world_id, turn_num=turn_num,
+                world_id=world_id, turn_num=turn_num, agent=agent,
             ))
             return ToolLoopResult(
                 final=result, tool_calls=executed, iterations=i, converged=True
@@ -703,7 +719,7 @@ async def run_tool_loop(
                 )
                 await bus.publish(make_converge_event(
                     f"收尾工具 {stop['name']} 命中", len(executed),
-                    world_id=world_id, turn_num=turn_num,
+                    world_id=world_id, turn_num=turn_num, agent=agent,
                 ))
                 return ToolLoopResult(
                     final=result,
@@ -731,7 +747,8 @@ async def run_tool_loop(
             if tc["name"] in _SEARCH_TOOLS:  # 状态：累计检索次数用于触发收敛提示
                 search_count += 1
             out = await runner.execute(
-                tc["name"], tc["arguments"], world_id=world_id, turn_num=turn_num
+                tc["name"], tc["arguments"],
+                world_id=world_id, turn_num=turn_num, agent=agent,
             )
             current.append(
                 {

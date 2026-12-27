@@ -297,6 +297,7 @@ async def run_opening_setup(
         turn_num=0,
         temperature=_temperature,
         stop_tool_name=PRESENT_OPENING_NAME,
+        agent="opening",
     )
     # 状态：LLM 失败或触顶未收敛 → 开场决策失败，抛错由上层处理
     if not result.final.is_ok:

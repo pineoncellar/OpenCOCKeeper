@@ -653,3 +653,110 @@ async def test_tool_loop_thought_persisted_to_trace(world_id, fake_llm):
         m.get("role") == "assistant" and m.get("content") == "思考2：信息已足"
         for m in reqs[2]["data"]["messages"]
     )
+
+
+async def test_tool_loop_trace_carries_agent_duration_and_usage(world_id, fake_llm):
+    """闭环 trace：llm_request / llm_response 带 agent、duration_ms 与 usage。"""
+    from src.llm.client import LLMResult
+    from src.webui import trace_store as ts
+
+    runner = ToolRunner()
+    runner.register("spy", lambda **kw: {"ok": True})
+    fake_llm.set_response(
+        "smart",
+        LLMResult(
+            text="收敛：剧情推进。", tier="smart", model_name="fake-smart",
+            messages=[], duration_ms=37,
+            usage={
+                "prompt_tokens": 8, "completion_tokens": 3,
+                "prompt_tokens_details": {"cached_tokens": 2},
+            },
+        ),
+    )
+    result = await run_tool_loop(
+        fake_llm.call, "smart", [{"role": "user", "content": "观察铁门"}],
+        build_tool_schemas(), runner, world_id=world_id, turn_num=1,
+        agent="director",
+    )
+    assert result.converged is True
+    trace_file = ts._turn_path(ts.TRACE_DIR, world_id, 1)
+    events = [
+        json.loads(line)
+        for line in trace_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    req = next(e for e in events if e["event_type"] == "llm_request")
+    resp = next(e for e in events if e["event_type"] == "llm_response")
+    assert req["agent"] == "director"
+    assert resp["agent"] == "director"
+    assert resp["data"]["model"] == "fake-smart"
+    assert resp["data"]["duration_ms"] == 37
+    assert resp["data"]["usage"]["prompt_tokens_details"]["cached_tokens"] == 2
+
+
+async def test_tool_loop_trace_agent_covers_tool_and_converge_events(
+    storage, world_id, fake_llm
+):
+    """自定义 agent 名同时落到工具调用/结果与收敛事件，供前端按 Agent 归类。"""
+    from src.webui import trace_store as ts
+
+    _seed_pc(storage, world_id)
+    runner = build_default_runner(storage)
+    fake_llm.set_response(
+        "smart",
+        _fake_llm_step([
+            {"id": "call_1", "name": "manage_tags",
+             "arguments": {"entity_id": "pc_01", "add_tags": ["流血"]}},
+        ]),
+    )
+    result = await run_tool_loop(
+        fake_llm.call, "smart", [{"role": "user", "content": "调查员检查伤口"}],
+        build_tool_schemas(), runner, world_id=world_id, turn_num=1,
+        agent="combat",
+    )
+    assert result.converged is True
+    trace_file = ts._turn_path(ts.TRACE_DIR, world_id, 1)
+    events = [
+        json.loads(line)
+        for line in trace_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    for etype in ("llm_request", "llm_response", "tool_call", "tool_result", "converge"):
+        matched = [e for e in events if e["event_type"] == etype]
+        assert matched and all(e["agent"] == "combat" for e in matched), etype
+    responses = [e for e in events if e["event_type"] == "llm_response"]
+    assert all(e["data"]["duration_ms"] >= 0 for e in responses)
+
+
+async def test_tool_loop_strict_tool_handler_ignores_agent_inject(world_id, fake_llm):
+    """回归：agent 仅用于 trace 归属，不得注入工具参数——严格签名工具须正常执行。"""
+    from src.webui import trace_store as ts
+
+    runner = ToolRunner()
+
+    def strict_tool(x, world_id, turn_num):
+        return {"ok": True, "echo": {"x": x, "world_id": world_id, "turn_num": turn_num}}
+
+    runner.register("strict_tool", strict_tool)
+    fake_llm.set_response(
+        "smart",
+        _fake_llm_step([{"id": "c1", "name": "strict_tool", "arguments": {"x": 1}}]),
+    )
+    result = await run_tool_loop(
+        fake_llm.call, "smart", [{"role": "user", "content": "hi"}],
+        build_tool_schemas(), runner, world_id=world_id, turn_num=3,
+        agent="director",
+    )
+    assert result.converged is True
+    out = result.tool_calls[0]["output"]
+    assert out["ok"] is True
+    assert out["echo"] == {"x": 1, "world_id": world_id, "turn_num": 3}
+    trace_file = ts._turn_path(ts.TRACE_DIR, world_id, 3)
+    events = [
+        json.loads(line)
+        for line in trace_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    for etype in ("tool_call", "tool_result"):
+        matched = [e for e in events if e["event_type"] == etype]
+        assert matched and all(e["agent"] == "director" for e in matched), etype

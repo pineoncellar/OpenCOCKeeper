@@ -292,3 +292,32 @@ async def test_run_narrated_turn_narrator_failure_keeps_state(storage, world_id,
     assert storage.get_entity(world_id, "pc_01")["san"] == 57
     storage.undo_turn(world_id, 1)
     assert storage.get_entity(world_id, "pc_01")["san"] == 58
+
+
+async def test_narrate_trace_carries_agent_duration_and_usage(world_id, fake_llm):
+    """演播 trace：llm_request / llm_response 带 agent=narrator、耗时与 token 用量。"""
+    from src.llm.client import LLMResult
+    from src.webui.trace_store import get_trace_store
+
+    fake_llm.set_response(
+        "standard",
+        LLMResult(
+            text="昏黄的灯光下，你闻到一股挥发性颜料味……",
+            tier="standard", model_name="fake-standard", messages=[],
+            duration_ms=55,
+            usage={
+                "prompt_tokens": 20, "completion_tokens": 9,
+                "prompt_tokens_details": {"cached_tokens": 6},
+            },
+        ),
+    )
+    narrator = Narrator(llm=fake_llm.call)
+    await narrator.narrate(_make_directive(), world_id=world_id)
+    events = get_trace_store().load_turn(world_id, 1)
+    req = next(e for e in events if e.event_type == "llm_request")
+    resp = next(e for e in events if e.event_type == "llm_response")
+    assert req.agent == "narrator"
+    assert resp.agent == "narrator"
+    assert resp.data["model"] == "fake-standard"
+    assert resp.data["duration_ms"] == 55
+    assert resp.data["usage"]["prompt_tokens_details"]["cached_tokens"] == 6
