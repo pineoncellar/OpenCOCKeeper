@@ -122,7 +122,7 @@ context:
     max_active: 50                  # 全池活跃切片总数上限
     max_add_per_maintain: 2         # 单次周期维护最多新增切片数
     maintain_min_turns: 3           # 距上次周期维护累计新固化轮数达标才重扫切片池，避免超时兜底频繁改卡
-    max_content_chars: 500          # 单张切片正文截断上限
+    max_content_chars: 800          # 单张切片正文截断上限
     settle_wait_timeout: 1.5        # 下一轮装配目录前等待前序局部结算的最大秒数
 
 # ------------------------------------------------------------

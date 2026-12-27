@@ -962,3 +962,114 @@ def test_scene_state_normalizes_list_fields_to_dunhao(storage, world_id):
         "location": "事务所、书房",
         "present": "费莉西蒂、乔纳森",
     }
+
+
+# ====================================================================
+# 切片正文清洗
+# ====================================================================
+
+
+def test_clean_storylet_content_strips_card_header_echo(storage, world_id):
+    """模型误抄卡片头时剥离标题/when/触发类型/内容前缀，普通正文保持原样。"""
+    echoed = (
+        "- [s_a] 码头夜雾｜when: 玩家夜间靠近码头\n"
+        "  触发类型：可重复\n"
+        "  内容：浓雾里传来铁链拖地声。"
+    )
+    storage.apply_storylet_patches(
+        world_id,
+        1,
+        [
+            {
+                "op": "add",
+                "id": "s_echo",
+                "title": "码头夜雾",
+                "when": "玩家夜间靠近码头",
+                "content": echoed,
+            },
+        ],
+    )
+    assert storage.get_storylet(world_id, "s_echo")["content"] == "浓雾里传来铁链拖地声。"
+
+    storage.apply_storylet_patches(
+        world_id,
+        2,
+        [
+            {
+                "op": "update",
+                "id": "s_echo",
+                "content": (
+                    "标题｜when: 条件\n\n"
+                    "触发类型：一次性\n"
+                    "内容：\n改写后的正文"
+                ),
+            },
+            {
+                "op": "add",
+                "id": "s_plain",
+                "when": "触发",
+                "content": "普通正文只讲述剧情。",
+            },
+        ],
+    )
+    assert storage.get_storylet(world_id, "s_echo")["content"] == "改写后的正文"
+    # 状态：非卡片头的普通正文原样保留，不做任何剥离
+    assert storage.get_storylet(world_id, "s_plain")["content"] == "普通正文只讲述剧情。"
+
+
+def test_clean_storylet_content_preserves_undisclosed_tail(storage, world_id):
+    """超限时压缩【已披露】前缀并完整保留【未披露】尾段，尾段自身超限则在限内截断。"""
+    tail = "【未披露】玛丽在窗后认出偷窥者是乔纳森。"
+    storage.apply_storylet_patches(
+        world_id,
+        1,
+        [
+            {
+                "op": "add",
+                "id": "s_tail",
+                "when": "触发",
+                "content": "【已披露】" + "甲" * 60 + "\n" + tail,
+            },
+        ],
+        max_content_chars=40,
+    )
+    stored = storage.get_storylet(world_id, "s_tail")["content"]
+    assert len(stored) <= 40
+    assert stored.endswith(tail)
+    assert "…" in stored
+
+    long_content = "【已披露】前情\n【未披露】" + "乙" * 80
+    storage.apply_storylet_patches(
+        world_id,
+        2,
+        [
+            {
+                "op": "add",
+                "id": "s_long_tail",
+                "when": "触发",
+                "content": long_content,
+            },
+        ],
+        max_content_chars=20,
+    )
+    truncated = storage.get_storylet(world_id, "s_long_tail")["content"]
+    assert len(truncated) <= 20
+    assert truncated.startswith("【未披露】")
+
+
+def test_clean_storylet_content_plain_truncate_without_marker(storage, world_id):
+    """无【未披露】标记时仍按上限直接截断。"""
+    storage.apply_storylet_patches(
+        world_id,
+        1,
+        [
+            {
+                "op": "add",
+                "id": "s_plain_long",
+                "when": "触发",
+                "content": "丙" * 30,
+            },
+        ],
+        max_content_chars=12,
+    )
+    assert storage.get_storylet(world_id, "s_plain_long")["content"] == "丙" * 12

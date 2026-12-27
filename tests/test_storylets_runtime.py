@@ -116,6 +116,8 @@ def test_storylets_prompts_present_and_formattable():
     assert "patches" in settle_system and "consume" in settle_system
     assert "以本轮玩家实际看到的演播叙事为准" in settle_system
     assert "严禁附带或篡改 repeatable" in settle_system
+    assert "严禁把卡片标题" in settle_system
+    assert "严禁编造" in settle_system
     assert "本轮玩家实际看到的演播叙事" in settle_user
     assert "玩家只看到了第一段事实" in settle_user
     assert "检定失败" in settle_user and "s_a" in settle_user

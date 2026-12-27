@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -513,7 +514,7 @@ class Storage:
         allowed_ids: Optional[set] = None,
         max_active: int = 50,
         max_add: Optional[int] = None,
-        max_content_chars: int = 500,
+        max_content_chars: int = 800,
         require_turn_exists: bool = False,
     ) -> dict:
         """单事务执行受限 Storylet Patch 列表，返回 applied / skipped 明细。
@@ -695,11 +696,48 @@ class Storage:
 
     @staticmethod
     def _clean_storylet_content(value: Any, max_content_chars: int) -> str:
-        """切片正文清理：去首尾空白并按上限截断。"""
+        """切片正文清理：剥掉误抄的卡片头，超限时压缩【已披露】前缀并保留【未披露】尾段。"""
         text = str(value or "").strip()
-        if max_content_chars and max_content_chars > 0:
-            text = text[: int(max_content_chars)].strip()
-        return text
+        lines = text.split("\n")
+        # 状态：模型误把 _render_cards 渲染的卡片头抄回 content，逐行剥掉并跳过紧随其后的空行
+        header_re = re.compile(
+            r"^\s*(?:-\s*\[[^\]]+\]\s*)?[^\n]*[｜|]\s*when\s*[:：]", re.IGNORECASE
+        )
+        trigger_re = re.compile(r"^\s*触发类型\s*[:：]\s*(?:可重复|一次性)\s*$")
+        while lines:
+            if header_re.match(lines[0]) or trigger_re.match(lines[0]):
+                lines.pop(0)
+                while lines and not lines[0].strip():
+                    lines.pop(0)
+                continue
+            break
+        if lines:
+            lines[0] = re.sub(r"^\s*内容\s*[:：]\s*", "", lines[0], count=1)
+        text = "\n".join(lines).strip()
+        if not (
+            max_content_chars
+            and max_content_chars > 0
+            and len(text) > int(max_content_chars)
+        ):
+            return text
+        limit = int(max_content_chars)
+        idx = text.rfind("【未披露】")
+        if idx < 0:
+            return text[:limit].strip()
+        # 状态：保留【未披露】尾段，超限只压缩【已披露】前缀，绝不把未披露信息截掉
+        tail = text[idx:].strip()
+        if len(tail) >= limit:
+            return tail[:limit].strip()
+        prefix = text[:idx].rstrip()
+        if not prefix:
+            return tail
+        sep = "\n" if "\n" in text[:idx] else ""
+        budget = limit - len(tail) - len(sep)
+        if budget <= 0:
+            return tail
+        if budget == 1:
+            return (prefix[:1] + sep + tail)[:limit].strip()
+        return (prefix[: budget - 1].rstrip() + "…" + sep + tail).strip()
 
     @staticmethod
     def _coerce_repeatable(value: Any) -> int:

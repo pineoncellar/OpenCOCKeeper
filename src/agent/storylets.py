@@ -395,7 +395,7 @@ async def settle_storylets(
             patches,
             allowed_ids=allowed_ids,
             max_active=int(_cfg("max_active", 50)),
-            max_content_chars=int(_cfg("max_content_chars", 500)),
+            max_content_chars=int(_cfg("max_content_chars", 800)),
             require_turn_exists=True,
         )
         if not isinstance(applied, dict):
@@ -520,7 +520,7 @@ async def maintain_storylets(
         recap = str(world.get("global_recap") or "").strip() or "（暂无前情提要）"
         max_add = int(_cfg("max_add_per_maintain", 2))
         max_active = int(_cfg("max_active", 50))
-        max_content_chars = int(_cfg("max_content_chars", 500))
+        max_content_chars = int(_cfg("max_content_chars", 800))
         effective_turn = (
             int(turn_num)
             if turn_num is not None
