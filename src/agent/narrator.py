@@ -79,6 +79,8 @@ def _format_checks(checks: List[dict]) -> str:
     程序层只做透传不修改骰值/成败等级；Narrator 须把数值原样呈现给玩家，
     不得改写或臆造。无检定记录时返回占位说明。
     """
+    # 状态：纵深防御——暗骰条目绝不泄给 Narrator/玩家
+    checks = [c for c in (checks or []) if not c.get("secret")]
     if not checks:
         return "（本轮无检定）"
     lines = []
@@ -95,10 +97,16 @@ def _format_checks(checks: List[dict]) -> str:
         if dice:
             kind = "奖励" if dice > 0 else "惩罚"
             parts.append(f"（{kind}{abs(dice)}骰）")
-        # 状态：疯狂总结发作——权威区补持续时长，Narrator 依此报幕时间跳跃
+        # 状态：孤注一掷需原样报幕，使玩家感知风险二次承担
+        if c.get("is_pushed"):
+            parts.append("【孤注一掷】")
+        # 状态：总结发作（小时数）与即时发作（轮数）各自报幕时长
         hours = c.get("duration_hours")
         if hours:
             parts.append(f"（持续 {hours} 小时）")
+        rounds = c.get("duration_rounds")
+        if rounds:
+            parts.append(f"（持续 {rounds} 轮）")
         lines.append("- " + " ".join(parts))
     return "\n".join(lines)
 

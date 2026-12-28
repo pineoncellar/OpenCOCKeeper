@@ -143,6 +143,53 @@ def test_build_narrator_messages_structure():
     assert "【玩家风格侧写】" not in user
 
 
+def test_format_checks_filters_secret_and_renders_push_and_rounds():
+    """权威区渲染：暗骰条目被过滤，孤注一掷与即时发作轮数均原样报幕。"""
+    from src.agent.narrator import _format_checks
+
+    checks = [
+        _CHECK,
+        {
+            "entity_id": "pc_01",
+            "skill_or_attribute": "心理学",
+            "roll_value": 10,
+            "threshold": 50,
+            "success_level_label": "极难成功",
+            "secret": True,
+        },
+        {
+            "entity_id": "pc_01",
+            "skill_or_attribute": "说服",
+            "roll_value": 80,
+            "threshold": 50,
+            "success_level_label": "失败",
+            "is_pushed": True,
+        },
+        {
+            "entity_id": "pc_01",
+            "skill_or_attribute": "即时发作",
+            "roll_value": 4,
+            "threshold": 10,
+            "success_level_label": "抽中：失忆",
+            "duration_rounds": 6,
+            "kind": "bout",
+        },
+    ]
+    text = _format_checks(checks)
+    assert "侦查" in text
+    assert "心理学" not in text  # 状态：暗骰绝不泄给 Narrator/玩家
+    assert "【孤注一掷】" in text
+    assert "（持续 6 轮）" in text
+
+
+def test_format_checks_all_secret_returns_placeholder():
+    """全部为暗骰时过滤后为空，回占位说明而非空文本。"""
+    from src.agent.narrator import _format_checks
+
+    text = _format_checks([{**_CHECK, "secret": True}])
+    assert text == "（本轮无检定）"
+
+
 def test_build_narrator_messages_injects_table_profile():
     """非空玩家风格侧写注入 user，位置在大纲之后、检定权威区之前。"""
     messages = build_narrator_messages(
@@ -225,7 +272,11 @@ async def test_run_narrated_turn_pipeline(storage, world_id, fake_llm):
     assert isinstance(turn, NarratedTurn)
     assert turn.directive.turn_num == 1
     assert turn.directive.converged is True
-    assert turn.directive.state_changes["numeric_changes"] == {"pc_01.san": -1}
+    # 状态：理智损失同时累计单日损失计数
+    assert turn.directive.state_changes["numeric_changes"] == {
+        "pc_01.san": -1,
+        "pc_01.san_day_loss": 1,
+    }
     assert turn.directive.checks[0]["entity_id"] == "pc_01"
     assert "大厅" in turn.narration
     # 状态：落库 assistant=玩家视角叙事，directive=权威手记，checks 保留

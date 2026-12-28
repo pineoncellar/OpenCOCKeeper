@@ -102,6 +102,26 @@ def test_assemble_pc_shows_occupation(storage, world_id):
     assert "- 费莉西蒂（pc_01）[医生]" in bundle.snapshot
 
 
+def test_assemble_pc_renders_db_build_mov_and_luck(storage, world_id):
+    """快照血蓝理智行：属性齐备时追加 DB/体格/移动，有幸运则同行追加。"""
+    from src.rules.derived import derive_entity_stats
+
+    storage.update_world(world_id, player_ids=["pc_01"])
+    skills = {"STR": 70, "SIZ": 65, "DEX": 60, "LUCK": 55, "侦查": 60}
+    storage.create_entity(
+        world_id, "pc_01", "PC", "费莉西蒂",
+        hp=11, hp_max=12, mp=8, mp_max=9, san=59, san_max=99,
+        attributes_and_skills=skills,
+    )
+    bundle = assemble(storage, world_id)
+    derived = derive_entity_stats(skills)
+    assert (
+        f" | DB {derived['db']} / 体格 {derived['build']} / 移动 {derived['mov']}"
+        in bundle.snapshot
+    )
+    assert "| 幸运 55" in bundle.snapshot
+
+
 def test_render_background_interface():
     """render_background 接口：独立拼装长文段，空/无/占位值均返回空串。"""
     assert render_background(None) == ""

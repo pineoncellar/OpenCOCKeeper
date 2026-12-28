@@ -51,7 +51,7 @@ async def test_loop_passes_insanity_and_collects_extra_checks(storage, world_id)
     runner.reset_checks()
     out = await runner.execute(
         "check_and_update_stats",
-        {"entity_id": "pc_01", "san_change": -12},
+        {"entity_id": "pc_01", "san_change": -6},
         world_id=world_id, turn_num=1,
     )
     # 状态：insanity/suggested_tags 对模型可见
@@ -72,7 +72,7 @@ async def test_loop_insanity_collected_checks_are_check_list(storage, world_id):
     runner.reset_checks()
     await runner.execute(
         "check_and_update_stats",
-        {"entity_id": "pc_01", "san_change": -12},
+        {"entity_id": "pc_01", "san_change": -6},
         world_id=world_id, turn_num=1,
     )
     bout_check = runner.collected_checks[1]
@@ -141,7 +141,7 @@ async def test_director_pipeline_checks_include_madness(storage, world_id, fake_
             "text": None,
             "tool_calls": [
                 {"id": "c1", "name": "check_and_update_stats",
-                 "arguments": {"entity_id": "pc_01", "san_change": -12}}
+                 "arguments": {"entity_id": "pc_01", "san_change": -6}}
             ],
         }
 
@@ -161,28 +161,24 @@ async def test_director_pipeline_checks_include_madness(storage, world_id, fake_
 # ====================================================================
 
 def test_insanity_turn_rollback_restores_all(storage, world_id):
-    """疯狂轮：SAN 扣减 + 遍体鳞伤 HP 折半 + 疯狂 Tag 落库，undo 后三态完整还原。"""
+    """疯狂轮：SAN 扣减 + 遍体鳞伤 HP 折半 + 自动硬状态 Tag，undo 后三态完整还原。"""
     from src.tools.check_and_update_stats import check_and_update_stats as check_stats
     from src.tools.commit import apply_turn_change as commit
-    from src.tools.manage_tags import manage_tags as tags_tool
 
     _seed_int_pc(storage, world_id)
     d1 = check_stats(
         storage,
-        {"world_id": world_id, "entity_id": "pc_01", "san_change": -12},
+        {"world_id": world_id, "entity_id": "pc_01", "san_change": -6},
         rng=SeqRng([3, 0, 3, 4]),
     )["state_diff"]
-    d2 = tags_tool(
-        storage,
-        {"world_id": world_id, "entity_id": "pc_01",
-         "add_tags": ["临时性疯狂", "状态:遍体鳞伤"]},
-    )["state_diff"]
-    commit(storage, world_id, 1, [d1, d2])
+    # 状态：硬状态 Tag 由工具自动挂入 diff，无需额外手调 manage_tags 也能回档
+    commit(storage, world_id, 1, [d1])
 
     fresh = storage.get_entity(world_id, "pc_01")
-    assert fresh["san"] == 46  # 58 - 12
+    assert fresh["san"] == 52  # 58 - 6
     assert fresh["hp"] == 5    # 10 // 2 遍体鳞伤折半
     assert "临时性疯狂" in fresh["tags"]
+    assert "疯狂潜伏期" in fresh["tags"]
 
     storage.undo_turn(world_id, 1)
     restored = storage.get_entity(world_id, "pc_01")

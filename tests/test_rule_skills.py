@@ -48,8 +48,17 @@ def test_skill_cards_align_confirmed_combat_and_sanity_rules():
     sanity = skill_loader.read_rule_skill("sanity_madness")["content"]
     assert "总结发作" in sanity and "遍体鳞伤" in sanity
     assert "check_and_update_stats" in sanity and "duration_hours" in sanity
-    for obsolete in ("心身残疾", "偏执妄想", "人际依赖", "歇斯底里"):
-        assert obsolete not in sanity
+    # 表 7 即时症状 / 表 8 总结症状 / 潜伏期与不定性疯狂均须在卡内
+    for required in ("即时症状", "表 7", "总结症状", "表 8"):
+        assert required in sanity
+    for required in ("疯狂潜伏期", "不定性疯狂", "永久疯狂"):
+        assert required in sanity
+    assert "心身残疾" not in sanity
+
+    wounds = skill_loader.read_rule_skill("wounds_healing")["content"]
+    assert "按困难难度结算" not in wounds
+    for required in ("常规体质检定", "倒地", "即死", "MP 透支"):
+        assert required in wounds
 
 
 def test_skill_cards_and_director_align_check_restraint_and_social_matching():

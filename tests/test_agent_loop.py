@@ -23,6 +23,25 @@ from src.agent import (
     run_tool_loop,
 )
 from src.agent.schemas import main_agent_tool_names, tool_names
+from src.storage.diff import (
+    apply_diffs_to_entity,
+    empty_diff,
+    merge_diff,
+    record_inventory_change,
+    record_numeric_change,
+    record_tag_change,
+)
+
+
+class _SeqRng:
+    """按预设队列依次返回 randint 结果的测试桩，保证掷骰序列确定。"""
+
+    def __init__(self, values):
+        self._values = list(values)
+
+    def randint(self, a, b):
+        assert self._values, "预设骰序已耗尽"
+        return self._values.pop(0)
 
 
 # ====================================================================
@@ -140,6 +159,43 @@ async def test_runner_stats_strips_diff(storage, world_id):
     assert isinstance(check["is_success"], bool)
 
 
+async def test_runner_stats_secret_check_not_collected(storage, world_id):
+    """暗骰：模型仍可见检定结果，但 secret=True 的检定不进权威区。"""
+    _seed_pc(storage, world_id)
+    runner = build_default_runner(storage, rng=random.Random(7))
+    runner.reset_checks()
+    out = await runner.execute(
+        "check_and_update_stats",
+        {"entity_id": "pc_01", "skill_or_attribute": "侦查", "secret": True},
+        world_id=world_id, turn_num=1,
+    )
+    assert out["ok"] is True
+    assert out["check"]["secret"] is True  # 模型仍看到骰值
+    assert runner.collected_checks == []  # 权威区不收暗骰
+
+
+async def test_runner_opposed_check_collects_both_sides_once(storage, world_id):
+    """opposed_check 已挂载执行：双方检定各收一次，主 check 不重复入账。"""
+    _seed_pc(storage, world_id)
+    runner = build_default_runner(storage, rng=random.Random(42))
+    runner.reset_diffs()
+    runner.reset_checks()
+    out = await runner.execute(
+        "opposed_check",
+        {"attacker_id": "pc_01", "attacker_skill": "侦查", "defender_value": 50},
+        world_id=world_id, turn_num=1,
+    )
+    assert out["ok"] is True
+    assert out["summary"]
+    assert "state_diff" not in out  # 对抗检定零副作用，diff 已抽出
+    assert out["outcome"]["winner"] in {"a", "b", "tie", "none"}
+    assert out["check"]["entity_id"] == "pc_01"  # 模型仍可见权威骰值
+    # 状态：攻方（主 check）+ 守方（extra_checks）各入权威区一次，不重复
+    assert len(runner.collected_checks) == 2
+    # 主检定在前，追加检定在后
+    assert [c["entity_id"] for c in runner.collected_checks] == ["pc_01", "NPC"]
+
+
 async def test_runner_tags_collects_diff(storage, world_id):
     _seed_pc(storage, world_id)
     runner = build_default_runner(storage)
@@ -155,6 +211,132 @@ async def test_runner_tags_collects_diff(storage, world_id):
     assert len(runner.collected_diffs) == 1
     assert "pc_01" in runner.collected_diffs[0]["tags"]
     assert runner.collected_checks == []  # 无检定工具不产生 check
+
+
+async def test_same_turn_stats_overlay_hp_read_your_writes(storage, world_id):
+    """同回合两次数值修改：后一次读到前序未提交的 HP 叠加视图。"""
+    _seed_pc(storage, world_id)
+    runner = build_default_runner(storage, rng=random.Random(42))
+    runner.reset_diffs()
+    out1 = await runner.execute(
+        "check_and_update_stats",
+        {"entity_id": "pc_01", "hp_change": 1},
+        world_id=world_id, turn_num=1,
+    )
+    out2 = await runner.execute(
+        "check_and_update_stats",
+        {"entity_id": "pc_01", "hp_change": -1},
+        world_id=world_id, turn_num=1,
+    )
+    assert out1["stats_changed"]["hp"]["new"] == 11
+    # 第二次调用读到叠加视图中的 hp=11，而非库内旧值 10
+    assert out2["stats_changed"]["hp"]["old"] == 11
+    assert out2["stats_changed"]["hp"]["new"] == 10
+    merged = empty_diff()
+    for diff in runner.collected_diffs:
+        merge_diff(merged, diff)
+    assert merged["numeric_changes"]["pc_01.hp"] == 0
+    # 回合末仍未写库
+    assert storage.get_entity(world_id, "pc_01")["hp"] == 10
+
+
+async def test_same_turn_stats_overlay_mp_overflow(storage, world_id):
+    """同回合先 mp_change=-16 再 mp_change=-4：叠加视图读到 mp=0，透支伤血。"""
+    storage.create_entity(
+        world_id, "pc_01", "PC", "测试调查员",
+        hp=10, hp_max=20, mp=16, mp_max=20, san=60, san_max=99,
+        attributes_and_skills={"侦查": 60}, tags=[],
+    )
+    runner = build_default_runner(storage, rng=random.Random(42))
+    runner.reset_diffs()
+    out1 = await runner.execute(
+        "check_and_update_stats",
+        {"entity_id": "pc_01", "mp_change": -16},
+        world_id=world_id, turn_num=1,
+    )
+    out2 = await runner.execute(
+        "check_and_update_stats",
+        {"entity_id": "pc_01", "mp_change": -4},
+        world_id=world_id, turn_num=1,
+    )
+    assert out1["stats_changed"]["mp"]["new"] == 0
+    assert out2["stats_changed"]["mp"]["old"] == 0
+    assert out2["stats_changed"]["hp"]["old"] == 10
+    assert out2["stats_changed"]["hp"]["new"] == 6
+    merged = empty_diff()
+    for diff in runner.collected_diffs:
+        merge_diff(merged, diff)
+    assert merged["numeric_changes"]["pc_01.mp"] == -16
+    assert merged["numeric_changes"]["pc_01.hp"] == -4
+    fresh = storage.get_entity(world_id, "pc_01")
+    assert fresh["mp"] == 16 and fresh["hp"] == 10
+
+
+async def test_same_turn_sc_does_not_accumulate_day_start_twice(storage, world_id):
+    """连续两次 SC 通过叠加视图读到 san_day_start 已初始化，不重复累加。"""
+    storage.create_entity(
+        world_id, "pc_01", "PC", "测试调查员",
+        hp=10, hp_max=12, san=60, san_max=99,
+        san_day_start=0, san_day_loss=0,
+        attributes_and_skills={"侦查": 60}, tags=[],
+    )
+    runner = build_default_runner(storage, rng=_SeqRng([7, 0, 8, 0]))
+    runner.reset_diffs()
+    out1 = await runner.execute(
+        "check_and_update_stats",
+        {"entity_id": "pc_01", "san_sc_expression": "0/1"},
+        world_id=world_id, turn_num=1,
+    )
+    out2 = await runner.execute(
+        "check_and_update_stats",
+        {"entity_id": "pc_01", "san_sc_expression": "0/1"},
+        world_id=world_id, turn_num=1,
+    )
+    assert out1["stats_changed"]["san"]["new"] == 59
+    assert out2["stats_changed"]["san"]["old"] == 59
+    assert out2["stats_changed"]["san"]["new"] == 58
+    merged = empty_diff()
+    for diff in runner.collected_diffs:
+        merge_diff(merged, diff)
+    assert merged["numeric_changes"]["pc_01.san_day_start"] == 60
+    assert merged["numeric_changes"]["pc_01.san_day_loss"] == 2
+
+
+def test_apply_diffs_to_entity_overlays_without_mutating_source():
+    """内存叠加视图：数值支持上限钳位，标签/背包增删生效且不改原字典。"""
+    entity = {
+        "id": "pc_01", "hp": 10, "hp_max": 12, "mp": 5, "mp_max": 6,
+        "san": 60, "san_max": 99, "san_day_start": 60, "san_day_loss": 0,
+        "tags": ["清醒"],
+        "inventory": [{"name": "手电筒", "quantity": 1}],
+    }
+    d1 = empty_diff()
+    record_numeric_change(d1, "pc_01.hp", -3)
+    record_numeric_change(d1, "pc_01.san_day_loss", 5)
+    record_tag_change(d1, "pc_01", "流血")
+    record_inventory_change(d1, "pc_01", {"name": "钥匙", "quantity": 1})
+    d2 = empty_diff()
+    record_numeric_change(d2, "pc_01.hp", -20)
+    record_tag_change(d2, "pc_01", "清醒", removed=True)
+    record_inventory_change(
+        d2, "pc_01", {"name": "手电筒", "quantity": 1}, removed=True
+    )
+
+    view = apply_diffs_to_entity(entity, [d1, d2])
+    assert view["hp"] == 0  # 钳位到 [0, hp_max]
+    assert view["san_day_loss"] == 5
+    assert view["tags"] == ["流血"]
+    assert [i["name"] for i in view["inventory"]] == ["钥匙"]
+    # 入参实体不得被修改
+    assert entity["hp"] == 10
+    assert entity["san_day_loss"] == 0
+    assert entity["tags"] == ["清醒"]
+    assert entity["inventory"] == [{"name": "手电筒", "quantity": 1}]
+
+    empty_view = apply_diffs_to_entity(entity, [])
+    assert empty_view["hp"] == 10
+    assert empty_view is not entity
+    assert empty_view["tags"] is not entity["tags"]
 
 
 # ====================================================================

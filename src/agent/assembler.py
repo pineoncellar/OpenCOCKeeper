@@ -19,6 +19,7 @@ from src.agent.module_importer import get_module_blueprint_text
 from src.core.config import get_settings
 from src.core.exceptions import WorldNotFoundError
 from src.core.prompts import get_prompt
+from src.rules.derived import derive_entity_stats
 from src.rules.skill_loader import render_rule_skills_catalog
 
 # ====================================================================
@@ -170,12 +171,24 @@ def _render_pc(pc: Dict[str, Any]) -> str:
     occ = (pc.get("occupation") or "").strip()
     if occ:
         title = f"{title}[{occ}]"  # 状态：职业随名字渲染，主 Agent 每轮可见
-    parts = [
-        title,
-        f"  HP {pc['hp']}/{pc['hp_max']} | SAN {pc['san']}/{pc['san_max']} | "
-        f"MP {pc['mp']}/{pc['mp_max']}",
-    ]
     skills = pc.get("attributes_and_skills") or {}
+    # 状态：血蓝理智行——属性齐备时附派生值（伤害加值/体格/移动），有幸运则同行追加
+    vitals = (
+        f"  HP {pc['hp']}/{pc['hp_max']} | SAN {pc['san']}/{pc['san_max']} | "
+        f"MP {pc['mp']}/{pc['mp_max']}"
+    )
+    if any(k in skills for k in ("STR", "力量")) and any(
+        k in skills for k in ("SIZ", "体型")
+    ):
+        derived = derive_entity_stats(skills)
+        vitals += (
+            f" | DB {derived['db']} / 体格 {derived['build']}"
+            f" / 移动 {derived['mov']}"
+        )
+    luck_key = next((k for k in ("LUCK", "幸运") if k in skills), None)
+    if luck_key is not None:
+        vitals += f" | 幸运 {skills[luck_key]}"
+    parts = [title, vitals]
     if skills:
         parts.append(f"  技能：{'、'.join(f'{k}{v}' for k, v in skills.items())}")
     if pc.get("tags"):

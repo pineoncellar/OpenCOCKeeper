@@ -19,6 +19,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from src.core.log import get_logger
 from src.core.prompts import get_prompt
 from src.llm import LLMResult
+from src.storage.diff import apply_diffs_to_entity
 from src.webui.trace_engine import (
     get_trace_bus,
     make_converge_event,
@@ -158,6 +159,8 @@ class ToolRunner:
             return {"ok": False, "error": str(e)}
         if not isinstance(result, dict):
             result = {"ok": True, "result": result}
+        # 状态：私有追加检定键先于 Trace 发布弹出，不泄露给 TraceBus 或模型
+        extra_checks = result.pop("_runner_extra_checks", None)
         # 状态：发布 tool_result 事件到 TraceBus
         await bus.publish(make_tool_result_event(
             name, result, world_id=w_id, turn_num=t_num, agent=agent,
@@ -167,10 +170,14 @@ class ToolRunner:
         if diff:
             self.collected_diffs.append(diff)
         # 状态：额外保留检定结果权威副本（仍回填模型用于写手记，但 Narrator
-        # 以本副本为准，杜绝模型改写/遗漏骰值与成功等级）
+        # 以本副本为准，杜绝模型改写/遗漏骰值与成功等级）；暗骰不进权威区；
+        # 主检定在前，追加检定在后
         check = result.get("check")
-        if check:
+        if check and not check.get("secret"):
             self.collected_checks.append(check)
+        for extra in extra_checks or []:
+            if extra and not extra.get("secret"):
+                self.collected_checks.append(extra)
         logger.debug(
             "工具返回 name=%s ok=%s diff=%s check=%s",
             name, result.get("ok"), bool(diff), bool(check),
@@ -462,6 +469,26 @@ async def _run_query_archivist(
     return {"ok": True, "fact": fact}
 
 
+class _OverlayStorage:
+    """同回合只读叠加代理：读实体时叠加未提交 diff，写操作透明委派底层 storage。"""
+
+    def __init__(self, storage, runner: "ToolRunner") -> None:
+        self._storage = storage
+        self._runner = runner
+
+    def get_entity(self, world_id: str, entity_id: str) -> Optional[dict]:
+        """读取底层实体后叠加本轮已收集但未提交的 diff，不提前写库。"""
+        entity = self._storage.get_entity(world_id, entity_id)
+        if entity is None:
+            return None
+        if not self._runner.collected_diffs:
+            return entity
+        return apply_diffs_to_entity(entity, self._runner.collected_diffs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._storage, name)
+
+
 def build_default_runner(
     storage,
     memory: Optional[Any] = None,
@@ -484,6 +511,8 @@ def build_default_runner(
     from src.tools.manage_tags import manage_tags as _tags
 
     runner = ToolRunner()
+    # 状态：同回合只读叠加视图，连续工具调用可读到前序未提交变更
+    view = _OverlayStorage(storage, runner)
 
     async def _run_query_memory(**kwargs: Any) -> dict:
         """query_memory：多变体语义召回，返回记忆命中文本。"""
@@ -505,14 +534,17 @@ def build_default_runner(
 
     def _run_stats(**kwargs: Any) -> dict:
         """check_and_update_stats：三段式检定/数值/背包，回填摘要，diff 由 runner 抽走。"""
-        result = _stats(storage, kwargs, rng=rng)
+        result = _stats(view, kwargs, rng=rng)
         check = result["check"]
         if check is not None:
             # 状态：检定结果补上实体标识，Narrator 可区分"谁的检定"
             check = {**check, "entity_id": kwargs.get("entity_id")}
-        # 状态：疯狂链路追加检定（智力/总结发作/级联抽取）并入权威区，供 Narrator 演播
-        for extra in result.get("extra_checks") or []:
-            runner.collected_checks.append({**extra, "entity_id": kwargs.get("entity_id")})
+        # 状态：疯狂链路追加检定（智力/总结发作/级联抽取）交 ToolRunner 在主 check
+        # 之后入队，暗骰过滤统一由 ToolRunner 按暗骰规则处理
+        extra_checks = [
+            {**extra, "entity_id": kwargs.get("entity_id")}
+            for extra in (result.get("extra_checks") or [])
+        ]
         return {
             "ok": result["ok"],
             "summary": result["summary_for_agent"],
@@ -522,12 +554,31 @@ def build_default_runner(
             "insanity": result["insanity"],
             "suggested_tags": result["suggested_tags"],
             "rule_hints": result["rule_hints"],
+            "wound_cascade": result.get("wound_cascade"),
+            "treatment_result": result.get("treatment_result"),
             "state_diff": result["state_diff"],
+            "_runner_extra_checks": extra_checks or None,
+        }
+
+    def _run_opposed_check(**kwargs: Any) -> dict:
+        """opposed_check：对抗检定，主检定由 ToolRunner 按暗骰规则收集，避免重复入账。"""
+        from src.tools.opposed_check import opposed_check_tool as _opposed
+
+        result = _opposed(view, kwargs, rng=rng)
+        # 状态：守方检定块交 ToolRunner 在主 check 之后按暗骰规则入队
+        return {
+            "ok": result["ok"],
+            "summary": result["summary_for_agent"],
+            "check": result["check"],
+            "extra_checks": result["extra_checks"],
+            "outcome": result["outcome"],
+            "state_diff": result["state_diff"],
+            "_runner_extra_checks": result.get("extra_checks") or None,
         }
 
     def _run_tags(**kwargs: Any) -> dict:
         """manage_tags：增删动态状态标签，回填摘要，diff 由 runner 抽走。"""
-        result = _tags(storage, kwargs)
+        result = _tags(view, kwargs)
         return {
             "ok": result["ok"],
             "summary": result["summary_for_agent"],
@@ -538,6 +589,7 @@ def build_default_runner(
     runner.register("search_module", _run_search_tool)
     runner.register("query_memory", _run_query_memory)
     runner.register("check_and_update_stats", _run_stats)
+    runner.register("opposed_check", _run_opposed_check)
     runner.register("manage_tags", _run_tags)
     runner.register("get_pc_background", lambda **kw: _run_pc_background_tool(storage, **kw))
     runner.register("search_rule", _run_search_rule_tool)
