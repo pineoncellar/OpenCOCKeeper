@@ -3,7 +3,7 @@
 @File     :   test_combat.py
 @Desc     :   战斗规则内核单测：先攻排序、对抗比较、战技拦截、贯穿伤害、重伤濒死级联
 @Note     :   覆盖决策要点——闪避严格大于、反击平局攻击方胜、贯穿满额+加骰、
-             重伤按骰点伤害判定且护甲全挡不判、HP 归零重伤濒死
+             重伤按净伤达到半血判定且护甲全挡不判、HP 归零重伤濒死
 """
 
 import pytest
@@ -16,6 +16,7 @@ from src.rules.combat import (
     DEFENSE_NONE,
     TAG_DYING,
     TAG_MAJOR_WOUND,
+    TAG_PRONE,
     TAG_UNCONSCIOUS,
     compare_success_levels,
     dexterity_order,
@@ -216,17 +217,24 @@ def test_cascade_no_damage_no_tags():
 
 
 def test_cascade_major_wound_con_fail_unconscious():
-    # 骰点 6 >= 半血 5，CON 困难检定失败 → 重伤 + 昏迷；骰序 [6] 十位->个位=66 > 25
+    # 骰点 6 >= 半血 5，CON 常规检定失败 → 重伤倒地 + 昏迷；骰序 [6, 6] = 66 > 50
     r = _cascade(damage_total=6, rng=SeqRng([6, 6]))
     assert r["major_wound"] is True and r["unconscious"] is True
+    assert r["prone"] is True
     assert TAG_MAJOR_WOUND in r["tags"] and TAG_UNCONSCIOUS in r["tags"]
+    assert TAG_PRONE in r["tags"]
+    assert r["con_check"]["threshold"] == 50
+    assert r["con_check"]["success_level_label"] == "失败"
 
 
 def test_cascade_major_wound_con_success_stays_awake():
-    # CON 困难成功（25）→ 重伤但不昏迷；骰序 [2, 5] = 25 <= 25
+    # CON 常规成功（25 <= 50）→ 重伤倒地但不昏迷；骰序 [2, 5] = 25
     r = _cascade(damage_total=6, rng=SeqRng([2, 5]))
     assert r["major_wound"] is True and r["unconscious"] is False
+    assert r["prone"] is True
     assert TAG_MAJOR_WOUND in r["tags"] and TAG_UNCONSCIOUS not in r["tags"]
+    assert TAG_PRONE in r["tags"]
+    assert r["con_check"]["threshold"] == 50
 
 
 def test_cascade_hp_zero_without_major_unconscious():
@@ -258,6 +266,8 @@ def test_cascade_armor_fully_absorbs_no_major():
 
 
 def test_cascade_armor_partial_reduces_hp():
+    # 状态：6 点伤害被 4 点护甲吸收后净伤 2 不足半血 5，不判重伤也无 Tag
     r = _cascade(hp_old=10, hp_max=10, damage_total=6, armor=4)
     assert r["armor_abs"] == 4 and r["net_damage"] == 2
     assert r["hp_new"] == 8
+    assert r["major_wound"] is False and r["tags"] == []

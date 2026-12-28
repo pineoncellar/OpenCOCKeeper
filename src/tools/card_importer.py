@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Tuple
 
 from ..core.config import PROJECT_ROOT
 from ..core.log import get_logger
+from ..rules.derived import calc_hp_max, calc_mp_max, calc_san_max
 
 logger = get_logger(__name__)
 
@@ -287,20 +288,33 @@ def _parse_inventory(ws) -> List[str]:
 # ====================================================================
 
 
-def _derive_hp_san_mp(stats: Dict[str, int]) -> Tuple[int, int, int]:
-    """由八属性衍生 max HP/SAN/MP（CoC 7th 规则）：
-    max_hp = (CON + SIZ) // 10；max_mp = max(1, POW // 5)；max_san = POW。
+def _extract_mythos(skills: Dict[str, int]) -> int:
+    """从解析出的技能表读取克苏鲁神话技能值，缺失记 0。"""
+    for key in ("克苏鲁神话", "克苏鲁神话技能", "CM", "Cthulhu Mythos"):
+        if key in skills and skills[key] is not None:
+            return max(0, _to_int(skills[key]))
+    for name, value in skills.items():
+        if value is not None and "克苏鲁神话" in str(name):
+            return max(0, _to_int(value))
+    return 0
 
-    注意：CON/SIZ/POW 为百分值（15~90），除以 10 / 5 折算回基础属性（3~18）。
-    glyphkeeper 的 (CON+SIZ)//2 是错误实现（HP 高一倍），勿照抄。
+
+def _derive_hp_san_mp(
+    stats: Dict[str, int], mythos: int = 0
+) -> Tuple[int, int, int, int]:
+    """由八属性与克苏鲁神话衍生 HP/MP/初始理智/理智上限（CoC 7th 规则）。
+
+    hp_max = (CON + SIZ) // 10；mp_max = max(1, POW // 5)；
+    san = POW 且不超过 san_max；san_max = 99 - 克苏鲁神话技能值。
     """
     con = stats.get("CON", 0)
     siz = stats.get("SIZ", 0)
     pow_ = stats.get("POW", 0)
-    max_hp = (con + siz) // 10
-    max_mp = max(1, pow_ // 5)
-    max_san = pow_
-    return max_hp, max_mp, max_san
+    hp_max = calc_hp_max(con, siz)
+    mp_max = calc_mp_max(pow_)
+    san_max = calc_san_max(mythos)
+    san = min(max(0, int(pow_)), san_max)
+    return hp_max, mp_max, san, san_max
 
 
 # ====================================================================
@@ -333,7 +347,8 @@ def parse_investigator_xlsx(filepath: str | Path) -> Dict[str, Any]:
     if phobias:
         background["phobias_manias"] = phobias
 
-    max_hp, max_mp, max_san = _derive_hp_san_mp(stats)
+    mythos = _extract_mythos(skills)
+    max_hp, max_mp, san_start, san_max = _derive_hp_san_mp(stats, mythos)
     attributes_and_skills = {**stats, **skills}
 
     entity = {
@@ -344,8 +359,8 @@ def parse_investigator_xlsx(filepath: str | Path) -> Dict[str, Any]:
         "hp_max": max_hp,
         "mp": max_mp,
         "mp_max": max_mp,
-        "san": max_san,
-        "san_max": max_san,
+        "san": san_start,
+        "san_max": san_max,
         "attributes_and_skills": attributes_and_skills,
         "inventory": [{"name": i} for i in inventory],
         "background": background,

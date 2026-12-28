@@ -326,9 +326,15 @@ def _resolve_strike(storage, p: CombatResolveInput, rng) -> dict:
         cc = dict(physical["con_check"])
         cc["entity_id"] = p.target_id
         cc["skill_or_attribute"] = cc.pop("target", "体质")
-        cc["success_level_label"] = SUCCESS_LEVEL_LABEL.get(
-            cc.get("success_level"), ""
-        )
+        # 状态：保留 wounds 已生成的中文标签，仅缺失时按枚举名回退查表
+        label = cc.get("success_level_label")
+        if not label:
+            level = cc.get("success_level")
+            level_enum = (
+                SuccessLevel[level] if isinstance(level, str) else level
+            )
+            label = SUCCESS_LEVEL_LABEL.get(level_enum, "")
+        cc["success_level_label"] = label
         physical["con_check"] = _compact_con(cc)
         if not is_dry:
             extra_checks.append(cc)
@@ -346,6 +352,8 @@ def _resolve_strike(storage, p: CombatResolveInput, rng) -> dict:
         parts.append(f"目标陷入濒死（HP 归零）")
     if physical["unconscious"]:
         parts.append("目标昏迷倒下")
+    if physical.get("dead"):
+        parts.append("目标当场死亡")
     result = {
         "ok": True,
         "check": atk_block,
@@ -508,7 +516,6 @@ def build_combat_resolve_schema() -> Dict[str, Any]:
                 "enum": ["none", "dodge", "counterattack"],
                 "description": "目标防御动作：闪避需严格大于攻击方等级，反击平局攻击方胜",
             },
-            "defense_skill": {"type": "string", "description": "防御用技能名；缺省按防御动作推断"},
             "defense_skill": {"type": "string", "description": "防御用技能名；缺省按防御动作推断"},
             "damage_expression": {"type": "string", "description": "武器伤害表达式（如 1D6、2D6+2）"},
             "damage_bonus": {"type": "string", "description": "伤害加成 DB（如 1D4），空/0 不叠加"},

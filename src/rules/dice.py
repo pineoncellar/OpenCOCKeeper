@@ -65,20 +65,30 @@ def roll_with_bonus_penalty(
 ) -> D100Roll:
     """掷 d100 并应用奖惩骰，返回最终判定点数与全部十位骰明细。
 
-    CoC 7th 规则：个位固定为基准骰的个位，十位骰额外掷出后取极值——
-    奖励骰取 min（更易成功），惩罚骰取 max（更难成功）。
+    CoC 7th 规则：个位固定为基准骰的个位，十位骰额外掷出后按合成点数取极值——
+    奖励骰取 total 最小（更易成功），惩罚骰取 total 最大（更难成功）。
+    奖励骰与惩罚骰 1:1 互相抵消，net = bonus - penalty 决定实际生效方向。
       例：基准 (5,3)=53，奖励骰候选 2 → 最终 23；惩罚骰候选 8 → 最终 83
+      例：个位 0、十位候选 (0,9) → 奖励骰取 90（非 100）、惩罚骰取 100（非 90）
     """
-    if bonus > 0 and penalty > 0:
-        raise ValueError("奖励骰与惩罚骰不可同时存在")
+    bonus = int(bonus)
+    penalty = int(penalty)
+    if bonus < 0 or penalty < 0:
+        raise ValueError("奖励骰与惩罚骰数量不可为负")
+    # 状态：奖惩骰 1:1 抵消后只按净值掷额外十位骰
+    net = bonus - penalty
     rng = rng or random
     base_tens = _tens_die(rng)
     ones = _tens_die(rng)
     candidates: List[int] = [base_tens]
-    extra = bonus if bonus > 0 else penalty
-    for _ in range(abs(extra)):
+    for _ in range(abs(net)):
         candidates.append(_tens_die(rng))
-    final_tens = max(candidates) if penalty else min(candidates)
+    if net > 0:
+        final_tens = min(candidates, key=lambda t: _compose_total(t, ones))
+    elif net < 0:
+        final_tens = max(candidates, key=lambda t: _compose_total(t, ones))
+    else:
+        final_tens = base_tens
     return D100Roll(tuple(candidates), ones, _compose_total(final_tens, ones))
 
 

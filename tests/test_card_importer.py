@@ -16,7 +16,9 @@ from src.tools.card_importer import (
 )
 
 
-def _make_card(path: Path, *, sheet: str = "人物卡") -> Path:
+def _make_card(
+    path: Path, *, sheet: str = "人物卡", mythos: int | None = None
+) -> Path:
     """构造一张最小 xlsx 角色卡（骰子工厂布局坐标）。"""
     from openpyxl import Workbook
 
@@ -49,6 +51,10 @@ def _make_card(path: Path, *, sheet: str = "人物卡") -> Path:
     ws.cell(row=16, column=16, value=10)
     ws.cell(row=17, column=6, value="图书馆使用")
     ws.cell(row=17, column=10, value=5)
+    # 可选：克苏鲁神话技能（用于验证理智上限 = 99 - 克苏鲁神话）
+    if mythos is not None:
+        ws.cell(row=18, column=6, value="克苏鲁神话")
+        ws.cell(row=18, column=10, value=mythos)
     # 右半 AB16 斗殴
     ws.cell(row=16, column=28, value="斗殴")
     ws.cell(row=16, column=32, value=25)
@@ -106,13 +112,30 @@ def test_parse_entity_occupation(tmp_path):
 
 
 def test_parse_entity_derived_hp_san_mp(tmp_path):
-    """entity：HP/SAN/MP 由八属性衍生（CON+SIZ//10、POW//5、POW），满状态入场。"""
+    """entity：HP/MP 由八属性衍生，san = POW、san_max = 99 - 克苏鲁神话（默认 0）。"""
     card = _make_card(tmp_path / "felicity.xlsx")
     entity = parse_investigator_xlsx(card)["entity"]
     assert entity["hp"] == entity["hp_max"] == (60 + 50) // 10  # 11
     assert entity["mp"] == entity["mp_max"] == max(1, 70 // 5)  # 14
-    assert entity["san"] == entity["san_max"] == 70
+    assert entity["san"] == 70
+    assert entity["san_max"] == 99
     assert entity["entity_type"] == "PC"
+
+
+def test_parse_entity_san_max_reduced_by_mythos(tmp_path):
+    """entity：克苏鲁神话技能扣减理智上限，初始理智不超过上限。"""
+    card = _make_card(tmp_path / "mythos.xlsx", mythos=10)
+    entity = parse_investigator_xlsx(card)["entity"]
+    assert entity["san_max"] == 89
+    assert entity["san"] == 70
+
+
+def test_parse_entity_san_clamped_by_low_san_max(tmp_path):
+    """entity：克苏鲁神话过高导致 san_max < POW 时，初始理智钳制为 san_max。"""
+    card = _make_card(tmp_path / "mythos_high.xlsx", mythos=40)
+    entity = parse_investigator_xlsx(card)["entity"]
+    assert entity["san_max"] == 59
+    assert entity["san"] == 59
 
 
 def test_parse_entity_background_and_inventory(tmp_path):
@@ -141,7 +164,7 @@ def test_parse_entity_feed_create_entity(tmp_path, storage, world_id):
     saved = storage.get_entity(world_id, "pc_01")
     assert saved["name"] == "费莉西蒂·利丝"
     assert saved["hp"] == 11 and saved["hp_max"] == 11
-    assert saved["san"] == 70 and saved["san_max"] == 70
+    assert saved["san"] == 70 and saved["san_max"] == 99
     assert saved["attributes_and_skills"]["侦查"] == 60
     assert saved["background"]["belief"] == "真正的力量"
     assert saved["inventory"] == [{"name": "左轮手枪"}, {"name": "笔记本"}]

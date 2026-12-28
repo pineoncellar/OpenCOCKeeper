@@ -78,15 +78,48 @@ def test_no_bonus_penalty_equals_base():
     assert roll.total == 53
 
 
-def test_bonus_and_penalty_mutually_exclusive():
+def test_bonus_and_penalty_cancel_one_to_one():
+    # 奖励骰与惩罚骰 1:1 抵消：bonus=1, penalty=1 → net=0，不再额外掷十位骰
+    roll = roll_with_bonus_penalty(bonus=1, penalty=1, rng=SeqRng([5, 3]))
+    assert roll.tens_list == (5,)
+    assert roll.total == 53
+    # bonus=2, penalty=1 → net=1，额外掷一个十位骰取 min
+    roll2 = roll_with_bonus_penalty(bonus=2, penalty=1, rng=SeqRng([5, 3, 2]))
+    assert roll2.tens_list == (5, 2)
+    assert roll2.total == 23
+    # bonus=1, penalty=2 → net=-1，额外掷一个十位骰取 max
+    roll3 = roll_with_bonus_penalty(bonus=1, penalty=2, rng=SeqRng([5, 3, 8]))
+    assert roll3.tens_list == (5, 8)
+    assert roll3.total == 83
+
+
+def test_negative_bonus_or_penalty_raises():
     with pytest.raises(ValueError):
-        roll_with_bonus_penalty(bonus=1, penalty=1, rng=SeqRng([1, 1, 1]))
+        roll_with_bonus_penalty(bonus=-1, rng=SeqRng([1, 1]))
+    with pytest.raises(ValueError):
+        roll_with_bonus_penalty(penalty=-1, rng=SeqRng([1, 1]))
 
 
-def test_bonus_can_turn_00_into_100_guard():
-    # 基准 (0,0)=100；奖励骰候选 9 → min(0,9)=0 → 仍是 100（00 组合）
-    roll = roll_with_bonus_penalty(bonus=1, rng=SeqRng([0, 0, 9]))
-    assert roll.total == 100
+def test_bonus_penalty_extreme_compare_with_ones_zero():
+    # 个位=0、十位候选 (0,9)：合成点数分别为 100 与 90
+    # 奖励骰取 total 最小 → 90（非 100）
+    bonus_roll = roll_with_bonus_penalty(bonus=1, rng=SeqRng([0, 0, 9]))
+    assert bonus_roll.tens_list == (0, 9)
+    assert bonus_roll.ones == 0
+    assert bonus_roll.total == 90
+    # 惩罚骰取 total 最大 → 100（非 90）
+    penalty_roll = roll_with_bonus_penalty(penalty=1, rng=SeqRng([0, 0, 9]))
+    assert penalty_roll.tens_list == (0, 9)
+    assert penalty_roll.ones == 0
+    assert penalty_roll.total == 100
+
+
+def test_bonus_penalty_extreme_compare_reversed_order():
+    # 基准十位 9、候选 0，个位 0：奖励取 90，惩罚取 100
+    bonus_roll = roll_with_bonus_penalty(bonus=1, rng=SeqRng([9, 0, 0]))
+    assert bonus_roll.total == 90
+    penalty_roll = roll_with_bonus_penalty(penalty=1, rng=SeqRng([9, 0, 0]))
+    assert penalty_roll.total == 100
 
 
 # ============================================

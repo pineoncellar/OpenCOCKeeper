@@ -140,7 +140,7 @@ def test_strike_counterattack_success_counters(storage, world_id):
 def test_strike_impale_max_plus_rolled_and_major_wound(storage, world_id):
     _make(storage, world_id, "atk", etype="PC")
     _make(storage, world_id, "tgt", hp=20, hp_max=20)
-    # 攻击 10 EXTREME（≤14）贯穿：满额 6 + 掷骰 4 = 10；CON 困难 66 > 25 失败 → 昏迷
+    # 攻击 10 EXTREME（≤14）贯穿：满额 6 + 掷骰 4 = 10；CON 常规 66 > 50 失败 → 昏迷
     r = combat_resolve(storage, {
         "world_id": world_id, "action": "strike",
         "attacker_id": "atk", "target_id": "tgt",
@@ -149,13 +149,16 @@ def test_strike_impale_max_plus_rolled_and_major_wound(storage, world_id):
     dmg = r["damage"]
     assert dmg["impale"] is True and dmg["max_value"] == 6 and dmg["total"] == 10
     phy = r["physical"]
-    assert phy["major_wound"] is True and phy["unconscious"] is True
+    assert phy["major_wound"] is True and phy["prone"] is True
+    assert phy["unconscious"] is True
     diff = r["state_diff"]
     assert diff["numeric_changes"] == {"tgt.hp": -10}
-    assert set(diff["tags"]["tgt"]["added"]) == {"重伤", "昏迷"}
-    # CON 检定进权威区
+    assert set(diff["tags"]["tgt"]["added"]) == {"重伤", "倒地", "昏迷"}
+    # CON 检定进权威区，保留 wounds 生成的中文成功等级标签
     con = [c for c in r["extra_checks"] if c.get("kind") == "con_check_major_wound"]
     assert len(con) == 1 and con[0]["is_success"] is False
+    assert con[0]["success_level_label"] == "失败"
+    assert con[0]["threshold"] == 50
 
 
 def test_strike_impale_respects_armor_no_tag_when_zero_net(storage, world_id):
@@ -288,6 +291,7 @@ def test_strike_dry_run_major_wound_keeps_con_check_out_of_extra_checks(
     assert r["state_diff"] == {}
     assert r["physical"]["major_wound"] is True
     assert r["physical"]["con_check"] is not None
+    assert r["physical"]["con_check"]["success_level_label"] == "失败"
     assert r["extra_checks"] == []
 
 

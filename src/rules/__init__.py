@@ -1,18 +1,26 @@
 # -*- coding: utf-8 -*-
 """
 @File     :   __init__.py
-@Desc     :   规则内核包导出：掷骰、检定、数值边界与检定项解析
+@Desc     :   规则内核包导出：衍生属性、掷骰、检定、数值边界与检定项解析
 @Note     :   纯函数零 IO，不 import storage/llm；任何规则判定必须走本包，杜绝与 Prompt 混用
 """
 
 from .checks import (
     CheckResult,
+    CombinedCheckResult,
     Difficulty,
-    SuccessLevel,
+    LEVEL_RANK,
+    OpposedCheckResult,
     SUCCESS_LEVEL_LABEL,
+    SuccessLevel,
+    can_push_check,
+    combined_skill_check,
+    compare_success_levels,
     determine_success_level,
     get_difficulty_threshold,
+    opposed_check,
     parse_difficulty,
+    select_group_luck_entity,
     skill_check,
     stat_check,
 )
@@ -27,7 +35,6 @@ from .combat import (
     TAG_DYING,
     TAG_MAJOR_WOUND,
     TAG_UNCONSCIOUS,
-    compare_success_levels,
     dexterity_order,
     expression_max,
     maneuver_build_penalty,
@@ -35,19 +42,76 @@ from .combat import (
     resolve_physical_cascade,
     roll_damage_result,
 )
+from .wounds import (
+    TAG_DEAD,
+    TAG_PRONE,
+    TAG_STABILIZED,
+    resolve_damage_cascade,
+    resolve_dying_con_check,
+    resolve_first_aid,
+    resolve_medicine,
+    resolve_mp_overflow,
+    resolve_psychoanalysis,
+)
+from .derived import (
+    calc_damage_bonus_and_build,
+    calc_hp_max,
+    calc_mov,
+    calc_mp_max,
+    calc_san_max,
+    derive_entity_stats,
+)
 from .dice import D100Roll, roll_d100, roll_expression, roll_ndn, roll_with_bonus_penalty
-from .insanity import InsanityResult, TEMPORARY_INSANITY_LOSS, resolve_temporary_insanity
-from .stats import CheckTarget, clamp_stat, normalize_target_name, resolve_check_target
+from .insanity import (
+    InsanityResult,
+    TAG_INDEFINITE_INSANITY,
+    TAG_INSANITY_BOUT,
+    TAG_INSANITY_UNDERLYING,
+    TAG_PERMANENT_INSANITY,
+    TAG_TEMPORARY_INSANITY,
+    TEMPORARY_INSANITY_LOSS,
+    is_bout_immune,
+    resolve_sanity_loss,
+    resolve_sc_roll,
+    resolve_temporary_insanity,
+)
+from .insanity_tables import (
+    MANIAS,
+    PHOBIAS,
+    REALTIME_BOUTS,
+    SUMMARY_BOUTS,
+    pick_mania,
+    pick_phobia,
+    pick_realtime_bout,
+    pick_summary_bout,
+)
+from .stats import (
+    SKILL_ALIASES,
+    SKILL_DEFAULTS,
+    CheckTarget,
+    canonical_skill_name,
+    clamp_stat,
+    normalize_target_name,
+    resolve_check_target,
+)
 
 __all__ = [
     # checks
     "CheckResult",
+    "CombinedCheckResult",
     "Difficulty",
-    "SuccessLevel",
+    "LEVEL_RANK",
+    "OpposedCheckResult",
     "SUCCESS_LEVEL_LABEL",
+    "SuccessLevel",
+    "can_push_check",
+    "combined_skill_check",
+    "compare_success_levels",
     "determine_success_level",
     "get_difficulty_threshold",
+    "opposed_check",
     "parse_difficulty",
+    "select_group_luck_entity",
     "skill_check",
     "stat_check",
     # combat
@@ -61,13 +125,29 @@ __all__ = [
     "TAG_DYING",
     "TAG_MAJOR_WOUND",
     "TAG_UNCONSCIOUS",
-    "compare_success_levels",
     "dexterity_order",
     "expression_max",
     "maneuver_build_penalty",
     "opposed_combat",
     "resolve_physical_cascade",
     "roll_damage_result",
+    # wounds
+    "TAG_DEAD",
+    "TAG_PRONE",
+    "TAG_STABILIZED",
+    "resolve_damage_cascade",
+    "resolve_dying_con_check",
+    "resolve_first_aid",
+    "resolve_medicine",
+    "resolve_mp_overflow",
+    "resolve_psychoanalysis",
+    # derived
+    "calc_damage_bonus_and_build",
+    "calc_hp_max",
+    "calc_mov",
+    "calc_mp_max",
+    "calc_san_max",
+    "derive_entity_stats",
     # dice
     "D100Roll",
     "roll_d100",
@@ -76,10 +156,30 @@ __all__ = [
     "roll_with_bonus_penalty",
     # insanity
     "InsanityResult",
+    "TAG_TEMPORARY_INSANITY",
+    "TAG_INDEFINITE_INSANITY",
+    "TAG_PERMANENT_INSANITY",
+    "TAG_INSANITY_BOUT",
+    "TAG_INSANITY_UNDERLYING",
     "TEMPORARY_INSANITY_LOSS",
+    "is_bout_immune",
+    "resolve_sanity_loss",
+    "resolve_sc_roll",
     "resolve_temporary_insanity",
+    # insanity_tables
+    "MANIAS",
+    "PHOBIAS",
+    "REALTIME_BOUTS",
+    "SUMMARY_BOUTS",
+    "pick_mania",
+    "pick_phobia",
+    "pick_realtime_bout",
+    "pick_summary_bout",
     # stats
     "CheckTarget",
+    "SKILL_ALIASES",
+    "SKILL_DEFAULTS",
+    "canonical_skill_name",
     "clamp_stat",
     "normalize_target_name",
     "resolve_check_target",

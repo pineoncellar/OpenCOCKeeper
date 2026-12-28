@@ -14,20 +14,23 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from .checks import Difficulty, SuccessLevel, stat_check
+from .checks import (
+    LEVEL_RANK as _LEVEL_RANK,
+    SuccessLevel,
+    compare_success_levels,
+)
 from .dice import roll_expression
-from .stats import clamp_stat
+from .wounds import (
+    TAG_DEAD,
+    TAG_DYING,
+    TAG_MAJOR_WOUND,
+    TAG_PRONE,
+    TAG_STABILIZED,
+    TAG_UNCONSCIOUS,
+    resolve_damage_cascade,
+)
 
-# 成功等级排位（从高到低）：平局/胜负比较用此序——CRITICAL 5 > EXTREME 4 >
-# HARD 3 > REGULAR 2 > FAILURE 1 > FUMBLE 0
-_LEVEL_RANK: Dict[SuccessLevel, int] = {
-    SuccessLevel.CRITICAL: 5,
-    SuccessLevel.EXTREME: 4,
-    SuccessLevel.HARD: 3,
-    SuccessLevel.REGULAR: 2,
-    SuccessLevel.FAILURE: 1,
-    SuccessLevel.FUMBLE: 0,
-}
+# 成功等级排位（从高到低）由 checks.LEVEL_RANK 统一提供（导入别名 _LEVEL_RANK）
 
 # 拔枪待击的先攻加成（CoC 7th：先手拔枪者 DEX+50，仍须通过先攻检定，引擎侧以加成近似）
 READY_GUN_BONUS = 50
@@ -44,10 +47,7 @@ DEFENSE_COUNTERATTACK = "counterattack"
 DEFENSE_NONE = "none"
 DEFENSE_KINDS = frozenset({DEFENSE_DODGE, DEFENSE_COUNTERATTACK, DEFENSE_NONE})
 
-# 物理状态 Tag（濒死/昏迷/重伤为持久伤情，战斗结束保留；由 tool 层写 state_diff）
-TAG_MAJOR_WOUND = "重伤"
-TAG_UNCONSCIOUS = "昏迷"
-TAG_DYING = "濒死"
+# 物理状态 Tag 由 wounds 模块统一定义并在此模块保持导出（re-export）
 
 # ============================================
 # 先攻排序
@@ -155,10 +155,7 @@ def dexterity_order(
 # ============================================
 
 
-def compare_success_levels(left: SuccessLevel, right: SuccessLevel) -> int:
-    """两个成功等级相对高低：left 高于 right 回 1、相等回 0、低于回 -1。"""
-    lr, rr = _LEVEL_RANK[left], _LEVEL_RANK[right]
-    return (lr > rr) - (lr < rr)
+# compare_success_levels 由 checks 提供并在此模块保持原导出（re-export）
 
 
 def opposed_combat(
@@ -306,22 +303,6 @@ def roll_damage_result(
 # ============================================
 
 
-def _con_block(con: int, rng) -> Optional[dict]:
-    """重伤复苏的 CON 困难检定权威块（无 CON 属性时返回 None，心智/体质缺失不中断）。"""
-    if con is None:
-        return None
-    result = stat_check(int(con), Difficulty.HARD, rng=rng)
-    return {
-        "kind": "con_check_major_wound",
-        "target": "天性体质",
-        "roll_value": result.roll_value,
-        "threshold": result.threshold,
-        "success_level": result.success_level.value,
-        "success_level_label": None,  # 由 tool 层经 SUCCESS_LEVEL_LABEL 补齐
-        "is_success": result.is_success,
-    }
-
-
 def resolve_physical_cascade(
     *,
     hp_old: int,
@@ -332,47 +313,17 @@ def resolve_physical_cascade(
     rng: Optional[object] = None,
     already_major_wound: bool = False,
 ) -> Dict[str, Any]:
-    """一次命中伤害的物理级联：护甲吸收 → 重伤判定 → CON 困难检定 → HP 扣减 → 濒死导出。
+    """一次命中伤害的物理级联入口：委托 wounds.resolve_damage_cascade。
 
-    重伤基准 = 扣甲前骰点伤害 >= 最大 HP 的一半（更致命、贯穿易触发），但护甲全挡
-    （净伤为 0）时不判重伤；HP 归零时若本次为重伤或此前已受重伤则濒死，否则单纯昏迷。
-    返回 dict 含 net_damage / hp 镜像 / major_wound / con_check 权威块 / 状态 Tag。
+    保持既有参数签名与返回键兼容，并附带 prone / dead 字段；
+    护甲吸收、即死、重伤、CON 检定、濒死判定全部由 wounds 规则内核产出。
     """
-    armor_abs = min(max(0, armor), max(0, damage_total))
-    net = max(0, damage_total) - armor_abs
-    major = net > 0 and hp_max > 0 and damage_total >= hp_max / 2
-    con_check = None
-    unconscious = False
-    if major:
-        con_check = _con_block(con, rng)
-        if con_check is not None and not con_check["is_success"]:
-            unconscious = True
-    applied, hp_new = clamp_stat(hp_old, -net, low=0, high=hp_max)
-    dying = False
-    if hp_new <= 0:
-        if major or already_major_wound:
-            dying = True
-        else:
-            unconscious = True
-    # 状态：持久伤情 Tag 只建议给"确实命中"的结果，未命中/全被甲挡不产出
-    # 状态：持久伤情 Tag 只建议给"确实命中"的结果，未命中/全被甲挡不产出；
-    # 濒死者视为昏迷倒下（unconscious 一并置真，语义=失去行动能力但可急救）
-    tags: List[str] = []
-    if major:
-        tags.append(TAG_MAJOR_WOUND)
-    if dying:
-        tags.append(TAG_DYING)
-    if unconscious or dying:
-        tags.append(TAG_UNCONSCIOUS)
-    return {
-        "armor_abs": armor_abs,
-        "net_damage": net,
-        "hp_old": hp_old,
-        "hp_new": hp_new,
-        "hp_applied": applied,
-        "major_wound": major,
-        "unconscious": unconscious,
-        "dying": dying,
-        "tags": tags,
-        "con_check": con_check,
-    }
+    return resolve_damage_cascade(
+        hp_old=hp_old,
+        hp_max=hp_max,
+        damage_total=damage_total,
+        armor=armor,
+        con=con,
+        rng=rng,
+        already_major_wound=already_major_wound,
+    )
