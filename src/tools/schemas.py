@@ -29,23 +29,46 @@ class StatsUpdateInput:
     mp_change: Optional[int] = None
     san_change: Optional[int] = None
     san_sc_expression: Optional[str] = None
+    is_pushed: bool = False
+    secret: bool = False
+    bout_mode: str = "summary"
+    treatment: Optional[str] = None
+    reset_san_day: bool = False
     items_to_add: Optional[List[dict]] = None
     items_to_remove: Optional[List[str]] = None
 
     def has_update(self) -> bool:
-        """三段（检定/数值/背包）任一非空即视为有操作。"""
+        """三段（检定/数值/背包）或救治/休整任一项非空即视为有操作。"""
         return bool(
             self.skill_or_attribute
             or self.hp_change is not None
             or self.mp_change is not None
             or self.san_change is not None
             or self.san_sc_expression
+            or self.treatment
+            or self.reset_san_day
             or self.items_to_add
             or self.items_to_remove
         )
 
 
 _DIFFICULTY_VALUES = frozenset({"regular", "hard", "extreme"})
+_BOUT_MODES = frozenset({"summary", "realtime"})
+_TREATMENTS = frozenset({"first_aid", "medicine", "psychoanalysis"})
+
+
+def _parse_bool(value: Any, default: bool = False) -> bool:
+    """把布尔/字符串/数值归一为 bool；None 或缺省回退默认值。"""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if not text:
+            return default
+        return text in {"1", "true", "yes", "on"}
+    return bool(value)
 
 
 def parse_stats_update(raw: dict) -> StatsUpdateInput:
@@ -68,6 +91,24 @@ def parse_stats_update(raw: dict) -> StatsUpdateInput:
     if san_change is not None and san_sc:
         raise ConflictingInputError("san_change 与 san_sc_expression 互斥，只能选其一")
 
+    bout_mode = str(raw.get("bout_mode") or "summary").strip().lower()
+    if bout_mode not in _BOUT_MODES:
+        raise ValueError(f"非法 bout_mode: {bout_mode}，可选 summary/realtime")
+    treatment = str(raw.get("treatment") or "").strip().lower() or None
+    if treatment is not None and treatment not in _TREATMENTS:
+        raise ValueError(
+            f"非法 treatment: {treatment}，可选 first_aid/medicine/psychoanalysis"
+        )
+    # 状态：救治量由工具按检定结果自动结算，禁止与手动数值变更同时传入
+    if treatment in ("first_aid", "medicine") and raw.get("hp_change") is not None:
+        raise ConflictingInputError(
+            "treatment(first_aid/medicine) 与 hp_change 互斥：急救/医学治疗量由工具按检定结果自动结算，请勿同时传入 hp_change"
+        )
+    if treatment == "psychoanalysis" and san_change is not None:
+        raise ConflictingInputError(
+            "treatment(psychoanalysis) 与 san_change 互斥：精神分析结果由工具按检定结果自动结算，请勿同时传入 san_change"
+        )
+
     result = StatsUpdateInput(
         world_id=world_id,
         entity_id=entity_id,
@@ -80,6 +121,11 @@ def parse_stats_update(raw: dict) -> StatsUpdateInput:
         mp_change=raw.get("mp_change"),
         san_change=san_change,
         san_sc_expression=san_sc,
+        is_pushed=_parse_bool(raw.get("is_pushed"), False),
+        secret=_parse_bool(raw.get("secret"), False),
+        bout_mode=bout_mode,
+        treatment=treatment,
+        reset_san_day=_parse_bool(raw.get("reset_san_day"), False),
         items_to_add=raw.get("items_to_add"),
         items_to_remove=raw.get("items_to_remove"),
     )
@@ -104,6 +150,11 @@ def to_openai_function_schema() -> Dict[str, Any]:
             "mp_change": {"type": "integer", "description": get_prompt("params.check_and_update_stats.mp_change")},
             "san_change": {"type": "integer", "description": get_prompt("params.check_and_update_stats.san_change")},
             "san_sc_expression": {"type": "string", "description": get_prompt("params.check_and_update_stats.san_sc_expression")},
+            "is_pushed": {"type": "boolean", "description": get_prompt("params.check_and_update_stats.is_pushed")},
+            "secret": {"type": "boolean", "description": get_prompt("params.check_and_update_stats.secret")},
+            "bout_mode": {"type": "string", "enum": ["summary", "realtime"], "description": get_prompt("params.check_and_update_stats.bout_mode")},
+            "treatment": {"type": "string", "enum": ["first_aid", "medicine", "psychoanalysis"], "description": get_prompt("params.check_and_update_stats.treatment")},
+            "reset_san_day": {"type": "boolean", "description": get_prompt("params.check_and_update_stats.reset_san_day")},
             "items_to_add": {"type": "array", "items": {"type": "object"}, "description": get_prompt("params.check_and_update_stats.items_to_add")},
             "items_to_remove": {"type": "array", "items": {"type": "string"}, "description": get_prompt("params.check_and_update_stats.items_to_remove")},
         },

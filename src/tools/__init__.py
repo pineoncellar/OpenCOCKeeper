@@ -9,6 +9,7 @@ from .check_and_update_stats import check_and_update_stats
 from .commit import apply_turn_change
 from .get_pc_background import get_pc_background
 from .manage_tags import manage_tags
+from .opposed_check import build_opposed_check_schema, opposed_check_tool
 from .schemas import StatsUpdateInput, parse_stats_update, to_openai_function_schema
 
 __all__ = [
@@ -16,6 +17,8 @@ __all__ = [
     "apply_turn_change",
     "get_pc_background",
     "manage_tags",
+    "opposed_check_tool",
+    "build_opposed_check_schema",
     "StatsUpdateInput",
     "parse_stats_update",
     "to_openai_function_schema",
