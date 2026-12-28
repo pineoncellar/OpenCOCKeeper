@@ -29,7 +29,10 @@ from .diff import negate_diff
 from .schema import MIGRATIONS
 
 # 白名单：拒绝拼接任意列名，从根上防 SQL 注入与误改
-_NUMERIC_COLUMNS = frozenset({"hp", "hp_max", "mp", "mp_max", "san", "san_max"})
+_NUMERIC_COLUMNS = frozenset({
+    "hp", "hp_max", "mp", "mp_max", "san", "san_max",
+    "san_day_start", "san_day_loss",
+})
 _JSON_COLUMNS = frozenset({"attributes_and_skills", "inventory", "tags", "background"})
 _TEXT_COLUMNS = frozenset({"type", "name", "occupation"})
 
@@ -825,6 +828,8 @@ class Storage:
         mp_max: int = 0,
         san: int = 0,
         san_max: int = 0,
+        san_day_start: Optional[int] = None,
+        san_day_loss: int = 0,
         attributes_and_skills: Optional[Dict[str, Any]] = None,
         inventory: Optional[List[dict]] = None,
         tags: Optional[List[str]] = None,
@@ -835,15 +840,20 @@ class Storage:
 
         background 为调查员入模组前的背景故事 JSON（形象/信念/羁绊/创伤等），
         与 glyphkeeper Character 背景字段键对齐，键见 storage/schema.py 迁移 4 注释；
-        occupation 为调查员职业（角色卡 xlsx E5，如"私家侦探"）。
+        occupation 为调查员职业（角色卡 xlsx E5，如"私家侦探"）；
+        san_day_start 为当日理智起始值（未传时默认取 san）、san_day_loss 为当日已损失理智
+        （迁移 16 新增两列，走 numeric_changes 可回档）。
         """
+        if san_day_start is None:  # 状态：未显式传入时当日起始理智对齐当前 san
+            san_day_start = san
         self._require_world(world_id)
         with self._db.transaction() as conn:
             try:
                 conn.execute(
                     "INSERT INTO entities (world_id, id, type, name, hp, hp_max, mp, mp_max, "
-                    "san, san_max, attributes_and_skills, inventory, tags, background, occupation) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "san, san_max, san_day_start, san_day_loss, attributes_and_skills, "
+                    "inventory, tags, background, occupation) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         world_id,
                         entity_id,
@@ -855,6 +865,8 @@ class Storage:
                         mp_max,
                         san,
                         san_max,
+                        san_day_start,
+                        san_day_loss,
                         cjson.dumps(attributes_and_skills or {}),
                         cjson.dumps(inventory or []),
                         cjson.dumps(tags or []),
@@ -1628,7 +1640,8 @@ class Storage:
             # 实体
             ecols = [
                 "world_id", "id", "type", "name", "hp", "hp_max", "mp", "mp_max",
-                "san", "san_max", "attributes_and_skills", "inventory", "tags",
+                "san", "san_max", "san_day_start", "san_day_loss",
+                "attributes_and_skills", "inventory", "tags",
                 "created_at", "updated_at", "background", "occupation",
             ]
             for e in entities:
@@ -1639,6 +1652,9 @@ class Storage:
                         world_id, e.get("id", ""), e.get("type", ""), e.get("name", ""),
                         e.get("hp", 0), e.get("hp_max", 0), e.get("mp", 0),
                         e.get("mp_max", 0), e.get("san", 0), e.get("san_max", 0),
+                        # 状态：迁移 16 前老存档无这两列，回落当日起始取 san、已损失取 0
+                        e.get("san_day_start", e.get("san", 0)),
+                        e.get("san_day_loss", 0),
                         e.get("attributes_and_skills", "{}"), e.get("inventory", "[]"),
                         e.get("tags", "[]"), e.get("created_at") or _now_iso(),
                         e.get("updated_at") or _now_iso(),

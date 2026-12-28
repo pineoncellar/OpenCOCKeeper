@@ -123,3 +123,52 @@ def negate_diff(diff: dict) -> dict:
         for item in holder.get("removed", []):
             record_inventory_change(reverse, entity_id, item, removed=False)
     return reverse
+
+
+# ============================================
+# 同回合内存叠加视图（不写库）
+# ============================================
+
+
+def apply_diffs_to_entity(entity: dict, diffs: List[dict]) -> dict:
+    """把尚未落库的多个 diff 叠加到实体副本上，形成同回合只读叠加视图。
+
+    不修改入参 entity：浅拷贝实体并拷贝 tags 与 inventory；
+    数值钳位对齐实体上限（hp/mp/san 上限 >0 时生效，单日计数不低于 0）。
+    """
+    copy = dict(entity)
+    copy["tags"] = list(entity.get("tags") or [])
+    copy["inventory"] = [dict(item) for item in (entity.get("inventory") or [])]
+    if not diffs:
+        return copy
+    merged = empty_diff()
+    for diff in diffs:
+        merge_diff(merged, diff or {})
+    eid = copy.get("id")
+    for path, delta in (merged.get("numeric_changes") or {}).items():
+        target_id, _, field = str(path).partition(".")
+        if target_id != eid or field not in copy:
+            continue
+        value = int(copy[field]) + int(delta)
+        max_field = {"hp": "hp_max", "mp": "mp_max", "san": "san_max"}.get(field)
+        if max_field is not None:
+            high = int(copy.get(max_field) or 0)
+            value = max(0, value) if high <= 0 else max(0, min(value, high))
+        elif field in ("san_day_start", "san_day_loss"):
+            value = max(0, value)
+        copy[field] = value
+    tag_holder = (merged.get("tags") or {}).get(eid) or {}
+    for tag in tag_holder.get("added", []):
+        if tag not in copy["tags"]:
+            copy["tags"].append(tag)
+    for tag in tag_holder.get("removed", []):
+        if tag in copy["tags"]:
+            copy["tags"].remove(tag)
+    inv_holder = (merged.get("inventory") or {}).get(eid) or {}
+    for item in inv_holder.get("added", []):
+        if item not in copy["inventory"]:
+            copy["inventory"].append(dict(item))
+    for item in inv_holder.get("removed", []):
+        name = item.get("name")
+        copy["inventory"] = [i for i in copy["inventory"] if i.get("name") != name]
+    return copy

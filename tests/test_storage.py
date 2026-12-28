@@ -316,7 +316,7 @@ def test_migration_15_adds_pending_summary_turns(tmp_path):
     db.migrate(MIGRATIONS[:14])
     assert db.user_version() == 14
     storage = Storage(db=db)
-    assert db.user_version() == 15
+    assert db.user_version() == len(MIGRATIONS)  # 状态：自动升到最新版（含迁移 16）
     assert storage.get_pending_summary_turns("missing", 1) == []
     assert db.migrate(MIGRATIONS) == len(MIGRATIONS)
 
@@ -363,3 +363,67 @@ def test_import_legacy_world_data_defaults(storage, world_id):
     assert storage.get_world(target)["scene_state"] == {}
     assert storage.get_scene_state(target) == {}
     assert storage.get_storylet(target, "s_old")["scope"] == "全局"
+
+
+def test_create_entity_san_day_tracking_default_and_explicit(storage, world_id):
+    """迁移 16：未传 san_day_start 时默认对齐 san、
+    san_day_loss 默认 0；显式传入则原样落库。"""
+    storage.create_entity(world_id, "player_01", "PC", "费莉西蒂", san=55, san_max=99)
+    default_row = storage.get_entity(world_id, "player_01")
+    assert default_row["san_day_start"] == 55  # 状态：默认取当前 san 作为当日起始值
+    assert default_row["san_day_loss"] == 0
+    storage.create_entity(
+        world_id, "npc_01", "NPC", "酒保",
+        san=40, san_max=60, san_day_start=70, san_day_loss=13,
+    )
+    explicit_row = storage.get_entity(world_id, "npc_01")
+    assert explicit_row["san_day_start"] == 70
+    assert explicit_row["san_day_loss"] == 13
+
+
+def test_san_day_columns_undo_roundtrip(storage, world_id):
+    """走 numeric_changes 改 san_day_start / san_day_loss 后，
+    undo_turn 能精确还原两列。"""
+    storage.create_entity(
+        world_id, "player_01", "PC", "费莉西蒂",
+        san=55, san_max=99, san_day_start=60, san_day_loss=5,
+    )
+    storage.commit_turn(
+        world_id, 1,
+        state_diff={
+            "numeric_changes": {
+                "player_01.san_day_start": -8,
+                "player_01.san_day_loss": 9,
+            }
+        },
+    )
+    changed = storage.get_entity(world_id, "player_01")
+    assert changed["san_day_start"] == 52
+    assert changed["san_day_loss"] == 14
+    storage.undo_turn(world_id, 1)
+    restored = storage.get_entity(world_id, "player_01")
+    assert restored["san_day_start"] == 60  # 状态：回档精确还原当日起始理智
+    assert restored["san_day_loss"] == 5
+
+
+def test_export_import_san_day_columns_and_legacy_fallback(storage, world_id):
+    """导出/导入保留两列；删掉两键模拟老存档时，分别回落 san 与 0。"""
+    storage.create_entity(
+        world_id, "player_01", "PC", "费莉西蒂",
+        san=55, san_max=99, san_day_start=61, san_day_loss=7,
+    )
+    data = storage.export_world(world_id)
+    target = make_world_id(900, "san_day_import")
+    storage.import_world(data, target)
+    imported = storage.get_entity(target, "player_01")
+    assert imported["san_day_start"] == 61  # 状态：新存档两列原样迁移
+    assert imported["san_day_loss"] == 7
+    legacy = storage.export_world(world_id)
+    for row in legacy["entities"]:  # 状态：移除两列模拟迁移 16 前的老存档
+        row.pop("san_day_start", None)
+        row.pop("san_day_loss", None)
+    legacy_target = make_world_id(900, "san_day_legacy")
+    storage.import_world(legacy, legacy_target)
+    fallback = storage.get_entity(legacy_target, "player_01")
+    assert fallback["san_day_start"] == 55  # 状态：缺键回落当前 san
+    assert fallback["san_day_loss"] == 0

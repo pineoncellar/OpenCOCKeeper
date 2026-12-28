@@ -12,7 +12,8 @@
              为 world_state 补 scene_state 当前时空坐标列；
              迁移 14 新增 world_summary_history 摘要快照表，供回档精确恢复
              global_recap 与 table_profile，并幂等清洗 world_storylets 存量脏 scope；
-             迁移 15 新增 pending_summary_turns，供批中回档后补全摘要与侧写
+             迁移 15 新增 pending_summary_turns，供批中回档后补全摘要与侧写；
+             迁移 16 为 entities 补 san_day_start 与 san_day_loss 可回档数值列
 """
 
 from __future__ import annotations
@@ -235,6 +236,24 @@ def _migrate_pending_summary_turns(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_entity_san_day_tracking(conn: sqlite3.Connection) -> None:
+    """给 entities 补 san_day_start 与 san_day_loss 两个可回档数值列。
+
+    san_day_start 记录当日理智起始值、san_day_loss 记录当日已损失理智，均走
+    state_diff 数值分区回档；因 ALTER TABLE 无 IF NOT EXISTS，先 PRAGMA 预检
+    以兼容已手动补过列的旧库，重复 migrate 保持幂等。
+    """
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(entities)")}
+    if "san_day_start" not in existing:  # 状态：残留库预检，已存在则跳过 ALTER
+        conn.execute(
+            "ALTER TABLE entities ADD COLUMN san_day_start INTEGER NOT NULL DEFAULT 0"
+        )
+    if "san_day_loss" not in existing:  # 状态：残留库预检，已存在则跳过 ALTER
+        conn.execute(
+            "ALTER TABLE entities ADD COLUMN san_day_loss INTEGER NOT NULL DEFAULT 0"
+        )
+
+
 def _migrate_world_summary_history(conn: sqlite3.Connection) -> None:
     """建 world_summary_history 快照表与索引，并幂等清洗存量脏 scope。
 
@@ -399,4 +418,7 @@ MIGRATIONS: list[Migration] = [
     _migrate_world_summary_history,
     # 迁移 15：批中回档保留的轮次只补摘要和侧写。
     _migrate_pending_summary_turns,
+    # 迁移 16：entities 补 san_day_start / san_day_loss 可回档数值列
+    # （callable，内部 PRAGMA 预检再 ALTER，见文件上方 _migrate_entity_san_day_tracking）
+    _migrate_entity_san_day_tracking,
 ]
