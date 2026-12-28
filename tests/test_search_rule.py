@@ -233,3 +233,14 @@ def test_search_rule_on_generated_data_rules():
         hits = search_rule(query, top_k=3)
         assert hits, f"查询 {query!r} 在真实规则库上无命中"
         assert any(keyword in h.section.content for h in hits)
+    # 《守秘人规则书》核心条文守卫：疯狂潜伏期 / 大失败 50 阈值 / 急救稳定濒死
+    for query, keywords in [
+        ("疯狂潜伏期", ("疯狂潜伏期", "一段较为平稳")),
+        ("大失败", ("大失败", "50", "100")),
+        ("濒死 急救", ("濒死", "急救")),
+    ]:
+        hits = search_rule(query, top_k=3)
+        assert hits, f"查询 {query!r} 在真实规则库上无命中"
+        assert any(
+            all(k in h.section.content for k in keywords) for h in hits
+        ), f"查询 {query!r} 未命中同时包含 {keywords} 的条文"
