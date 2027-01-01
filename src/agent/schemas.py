@@ -203,6 +203,12 @@ def _start_combat_schema() -> Dict[str, Any]:
                         "dex": {"type": "integer"},
                         "fight_skill": {"type": "integer"},
                         "shoot_skill": {"type": "integer"},
+                        "armor": {"type": "integer"},
+                        "build": {"type": "integer"},
+                        "db": {"type": "string"},
+                        "dodge": {"type": "integer"},
+                        "mov": {"type": "integer"},
+                        "weapon": {"type": "string"},
                     },
                     "required": ["entity_id", "name", "hp", "dex"],
                 },
@@ -218,6 +224,13 @@ def _opposed_check_schema() -> Dict[str, Any]:
     from src.tools.opposed_check import build_opposed_check_schema
 
     return _drop_keys(build_opposed_check_schema(), INJECTED_KEYS)
+
+
+def _combat_resolve_schema() -> Dict[str, Any]:
+    """combat_resolve 的 parameters：复用原子工具 schema 并剔除注入字段。"""
+    from src.tools.combat_resolve import build_combat_resolve_schema
+
+    return _drop_keys(build_combat_resolve_schema(), INJECTED_KEYS)
 
 
 def _query_archivist_schema() -> Dict[str, Any]:
@@ -253,6 +266,7 @@ def build_tool_schemas() -> List[Dict[str, Any]]:
         _function("read_rule_skill", _read_rule_skill_schema()),
         _function("start_combat", _start_combat_schema()),
         _function("opposed_check", _opposed_check_schema()),
+        _function("combat_resolve", _combat_resolve_schema()),
         _function("query_archivist", _query_archivist_schema()),
     ]
 

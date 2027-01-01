@@ -358,6 +358,23 @@ def _render_tail_static_layer(
     return "\n\n".join([flags_block, pcs_block, _render_scene_state(world)])
 
 
+def _render_combat_block(storage, world_id: str) -> str:
+    """仅冲突活跃时渲染【当前冲突态势】与冲突裁决纪律；探索期返回空串零 token。"""
+    from src.agent.combat import is_combat_active, read_combat, render_combat_snapshot
+
+    cc = read_combat(storage, world_id)
+    entities = {e["id"]: e for e in storage.get_entities(world_id)}
+    if not is_combat_active(cc, entities):
+        return ""
+    snapshot_text = render_combat_snapshot(storage, world_id, cc, entities)
+    if not snapshot_text:
+        return ""
+    guidance = (get_prompt("director.combat_guidance") or "").strip()
+    if guidance:
+        return f"{snapshot_text}\n\n【冲突裁决纪律】\n{guidance}"
+    return snapshot_text
+
+
 def _render_snapshot(
     world: Dict[str, Any],
     pcs: List[dict],
@@ -455,16 +472,19 @@ def assemble(
         storylet_cards, _catalog_inline_threshold()
     )
     tail_static = _render_tail_static_layer(world, pcs)
+    combat_block = _render_combat_block(storage, world_id)
     snapshot_parts = [blueprint_block, memory_block]
     if catalog_block:
         snapshot_parts.append(catalog_block)
     snapshot_parts.append(tail_static)
+    if combat_block:
+        snapshot_parts.append(combat_block)
     snapshot = "\n\n".join(snapshot_parts)
     recent, recent_count = _render_recent(turns)
     action_block = f"【本轮行动】\n{action}" if action else ""
     prompt = _build_prompt(snapshot, recent, action)
     l4_text = "\n\n".join(
-        p for p in (catalog_block, tail_static, recent, action_block) if p
+        p for p in (catalog_block, tail_static, combat_block, recent, action_block) if p
     )
     token_budget = {
         "l1_static": estimate_tokens(meta),

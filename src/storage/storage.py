@@ -104,6 +104,14 @@ def _decode_scene_state(raw: Any) -> dict:
     return parsed
 
 
+def _decode_combat_runtime(raw: Any) -> dict:
+    """解析 combat_runtime：非法或空串容错返回 {}，非 dict 也视为空。"""
+    parsed = cjson.loads_or(raw, {})
+    if not isinstance(parsed, dict):
+        return {}
+    return parsed
+
+
 def _normalize_scene_state(
     value: Any, base: Optional[dict] = None
 ) -> Dict[str, str]:
@@ -1025,6 +1033,7 @@ class Storage:
         state_diff: Optional[dict] = None,
         context_data: Optional[Dict[str, Any]] = None,
         scene_state: Optional[Dict[str, Any]] = None,
+        combat_runtime: Optional[Dict[str, Any]] = None,
     ) -> dict:
         """单事务内应用 state_diff、场景时空变更并写入轮次记录。
 
@@ -1032,7 +1041,7 @@ class Storage:
         保证一轮变更与回档记录原子一致，崩溃不留半截状态；空 diff 也允许。
         context_data 携带 scene_state（或显式传 scene_state）时，同事务把变更前
         的旧 scene_state 精确记入 context_data["prev_scene_state"] 并更新世界坐标，
-        不侵入 state_diff 三分区。
+        不侵入 state_diff 三分区；combat_runtime 同理记入 prev_combat_runtime。
         """
         self._require_world(world_id)
         diff = state_diff or {}
@@ -1040,6 +1049,12 @@ class Storage:
         scene_patch = scene_state if scene_state is not None else ctx.get("scene_state")
         scene_update = isinstance(scene_patch, dict) and (
             scene_state is not None or "scene_state" in ctx
+        )
+        combat_patch = (
+            combat_runtime if combat_runtime is not None else ctx.get("combat_runtime")
+        )
+        combat_update = isinstance(combat_patch, dict) and (
+            combat_runtime is not None or "combat_runtime" in ctx
         )
         turn_id = make_turn_id(world_id, turn_num)
         with self._db.transaction() as conn:
@@ -1056,6 +1071,21 @@ class Storage:
                     "UPDATE world_state SET scene_state = ? WHERE world_id = ?",
                     (cjson.dumps(merged), world_id),
                 )  # 状态：同事务记录旧时空并写入新坐标
+            if combat_update:
+                row = conn.execute(
+                    "SELECT combat_runtime FROM world_state WHERE world_id = ?",
+                    (world_id,),
+                ).fetchone()
+                prev_combat = _decode_combat_runtime(
+                    row["combat_runtime"] if row else "{}"
+                )
+                if "prev_combat_runtime" not in ctx:
+                    ctx["prev_combat_runtime"] = prev_combat
+                ctx["combat_runtime"] = combat_patch
+                conn.execute(
+                    "UPDATE world_state SET combat_runtime = ? WHERE world_id = ?",
+                    (cjson.dumps(combat_patch), world_id),
+                )  # 状态：同事务记录旧战场并写入新切片
             if diff:
                 self._apply_diff(conn, world_id, diff)  # 状态：应用本轮变更
             try:
@@ -1284,6 +1314,8 @@ class Storage:
             self._apply_diff(conn, world_id, reverse)  # 状态：应用反向 diff
             self._rollback_storylets(conn, world_id, turn_num, exact_turn=True)  # 状态：回放切片快照
             self._restore_scene_state(conn, world_id, turn)  # 状态：精确恢复旧时空坐标
+            self._restore_combat_runtime(conn, world_id, turn)  # 状态：精确恢复旧战场切片
+            self._delete_created_entities(conn, world_id, turn)  # 状态：清理当轮新建实体
             self._rollback_world_summary(
                 conn, world_id, int(turn_num), exact_turn=True
             )  # 状态：仅回滚覆盖该轮的最新快照
@@ -1328,6 +1360,12 @@ class Storage:
             for t in turns:  # 状态：升序找最早携带 prev_scene_state 的已撤销轮次
                 if self._restore_scene_state(conn, world_id, t):
                     break
+            for t in turns:  # 状态：升序找最早携带 prev_combat_runtime 的已撤销轮次
+                if "prev_combat_runtime" in (t.get("context_data") or {}):
+                    self._restore_combat_runtime(conn, world_id, t)
+                    break
+            for t in ordered:  # 状态：清理被撤销轮次当轮新建实体
+                self._delete_created_entities(conn, world_id, t)
             self._rollback_world_summary(conn, world_id, int(turn_num))  # 状态：区间恢复摘要与侧写
             conn.execute(  # 状态：批量删除已撤销轮次
                 "DELETE FROM recent_turns WHERE world_id = ? AND turn_num >= ?",
@@ -1441,6 +1479,38 @@ class Storage:
             (cjson.dumps(prev_state), world_id),
         )
         return True
+
+    @staticmethod
+    def _restore_combat_runtime(
+        conn: sqlite3.Connection, world_id: str, turn: dict
+    ) -> bool:
+        """若轮次记录了 prev_combat_runtime，则精确回写旧战场切片并返回 True。"""
+        ctx = turn.get("context_data") or {}
+        if "prev_combat_runtime" not in ctx:
+            return False
+        prev_combat = ctx.get("prev_combat_runtime")
+        if not isinstance(prev_combat, dict):
+            return False
+        conn.execute(
+            "UPDATE world_state SET combat_runtime = ? WHERE world_id = ?",
+            (cjson.dumps(prev_combat), world_id),
+        )
+        return True
+
+    @staticmethod
+    def _delete_created_entities(
+        conn: sqlite3.Connection, world_id: str, turn: dict
+    ) -> None:
+        """删除轮次 context_data.created_entity_ids 记录当轮补注册的新实体。"""
+        ctx = turn.get("context_data") or {}
+        created = ctx.get("created_entity_ids")
+        if not isinstance(created, list) or not created:
+            return
+        for entity_id in created:
+            conn.execute(
+                "DELETE FROM entities WHERE world_id = ? AND id = ?",
+                (world_id, entity_id),
+            )  # 状态：当轮新建实体随回档彻底清除
 
     def _apply_diff(self, conn: sqlite3.Connection, world_id: str, diff: dict) -> None:
         # 数值分区：路径形如 "player_01.hp"，拆分实体与字段后增量更新

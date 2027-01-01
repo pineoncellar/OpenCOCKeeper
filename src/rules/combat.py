@@ -41,11 +41,21 @@ BUILD_INTERCEPT_DIFF = 3
 # 贯穿所需的最低成功等级：极难/大成功均触发贯穿（满额伤害 + 加骰伤害）
 IMPALE_LEVELS = frozenset({SuccessLevel.CRITICAL, SuccessLevel.EXTREME})
 
-# 防御动作枚举：闪避需严格大于攻击方等级；反击平局时攻击方占优
+# 防御动作枚举：闪避平级防守方胜；反击须防守方严格更高（平局攻击方胜）
 DEFENSE_DODGE = "dodge"
 DEFENSE_COUNTERATTACK = "counterattack"
 DEFENSE_NONE = "none"
 DEFENSE_KINDS = frozenset({DEFENSE_DODGE, DEFENSE_COUNTERATTACK, DEFENSE_NONE})
+
+# 攻击类型枚举：近战 / 远程火器
+ATTACK_MELEE = "melee"
+ATTACK_RANGED = "ranged"
+ATTACK_KINDS = frozenset({ATTACK_MELEE, ATTACK_RANGED})
+
+# 伤害类型枚举：贯穿（极限成功加骰伤害）/ 钝击（极限成功取满额不掷骰）
+DAMAGE_IMPALING = "impaling"
+DAMAGE_BLUNT = "blunt"
+DAMAGE_TYPES = frozenset({DAMAGE_IMPALING, DAMAGE_BLUNT})
 
 # 物理状态 Tag 由 wounds 模块统一定义并在此模块保持导出（re-export）
 
@@ -163,20 +173,22 @@ def opposed_combat(
     defender_level: SuccessLevel,
     defense: str = DEFENSE_NONE,
 ) -> Dict[str, Any]:
-    """结算一次近战对抗：攻击方成功等级 vs 防守方成功等级，按防御动作定命中断点。
+    """结算一次近战对抗：攻击方成功等级 vs 防守方成功等级，按 CoC 7th 对抗表定命中断点。
 
     defense 取值 dodge / counterattack / none：
-      dodge          闪避——防守方成功等级严格大于攻击方等级才闪开，平级或更低被击中
-      counterattack  反击——平局攻击方占优，防守方须严格大于才顶掉攻击并命中攻击方
+      dodge          闪避——防守方成功等级不低于攻击方即闪开（平级防守方胜）
+      counterattack  反击——防守方须严格高于攻击方才反击命中；攻击失败而防守成功时反击胜
       none           无防御——目标未反应，攻击成功即命中（忽略防守方等级）
     返回 dict：attacker_hits / defender_evades / counter_hits / 各侧等级与失败标记。
     """
     if defense not in DEFENSE_KINDS:
         raise ValueError(f"未知防御动作: {defense}，可选 {sorted(DEFENSE_KINDS)}")
-    atk_rank = _LEVEL_RANK[attacker_level]
     attacker_failed = attacker_level in (SuccessLevel.FAILURE, SuccessLevel.FUMBLE)
     attacker_fumbled = attacker_level is SuccessLevel.FUMBLE
     defender_fumbled = defender_level is SuccessLevel.FUMBLE
+    defender_succeeded = defender_level not in (
+        SuccessLevel.FAILURE, SuccessLevel.FUMBLE
+    )
     out: Dict[str, Any] = {
         "attacker_level": attacker_level.value,
         "defender_level": defender_level.value,
@@ -189,20 +201,27 @@ def opposed_combat(
         "defender_fumbled": defender_fumbled,
     }
     if attacker_failed:
+        # 状态：攻击失败/大失败无命中；仅反击且防守方成功时反击方胜
+        if defense == DEFENSE_COUNTERATTACK and defender_succeeded:
+            out["counter_hits"] = True
         return out
-    # 状态：攻击成功路径——按防御动作二分；counterattack 时防守方严格大于=反击命中
+    # 状态：攻击成功路径——闪避平级即闪开，反击须防守方严格更高才成立
     if defense == DEFENSE_NONE:
         out["attacker_hits"] = True
         return out
+    cmp = compare_success_levels(defender_level, attacker_level)
     if defense == DEFENSE_DODGE:
-        cmp = compare_success_levels(defender_level, attacker_level)
-        out["defender_evades"] = cmp > 0
+        out["defender_evades"] = cmp >= 0
         out["attacker_hits"] = not out["defender_evades"]
         return out
-    cmp = compare_success_levels(defender_level, attacker_level)
     out["counter_hits"] = cmp > 0
     out["attacker_hits"] = not out["counter_hits"]
     return out
+
+
+def check_malfunction(roll_value: int, malfunction: Optional[int]) -> bool:
+    """火器故障检定：故障值非空且骰点达到故障阈值即卡壳。"""
+    return malfunction is not None and int(roll_value) >= int(malfunction)
 
 
 # ============================================
@@ -239,8 +258,9 @@ _DIE_PART = re.compile(r"^(\d+)[D](\d+)$")
 
 
 def expression_max(expression: str) -> int:
-    """伤害表达式的最大可能值（贯穿满额伤害用）：1D6→6、2D6+2→14、1D6+1D4→10。
+    """伤害表达式的最大可能值：1D6→6、2D6+2→14、1D6-1→5、-1D4→-1。
 
+    正骰取满点、负骰取最小点（减项最小），支持前缀负号；
     非法表达式抛 ValueError，与 roll_expression 口径一致。
     """
     expr = (expression or "").strip().upper()
@@ -259,7 +279,8 @@ def expression_max(expression: str) -> int:
         match = _DIE_PART.match(part)
         if match:
             n, sides = int(match.group(1)), int(match.group(2))
-            total += sign * n * sides
+            # 状态：负骰项取最小点（每骰 1 点）才使整式最大
+            total += (n * sides) if sign > 0 else -n
         else:
             try:
                 total += sign * int(part)
@@ -270,31 +291,74 @@ def expression_max(expression: str) -> int:
 
 @dataclass(frozen=True)
 class DamageResult:
-    """一次命中伤害结算：常规掷骰 + 贯穿满额 + 合计。
+    """一次命中伤害结算：常规掷骰 + 贯穿/钝击极限 + DB 明细 + 合计。
 
-    impale 为真（极难/大成功）时 CoC 7th 贯穿=最大伤害 + 加骰伤害，total 即两者之和。
+    impale 为真（极难/大成功且非反击的贯穿伤）时 total=满额+额外武器掷骰；
+    extreme_damage 为真表示吃到极限成功加伤（贯穿或钝击满额）。
     """
 
     expression: str
-    rolled: int          # 常规掷骰结果
-    max_value: int       # 表达式上限（贯穿基准）
+    rolled: int          # 常规掷骰结果（钝击极限不掷骰记 0）
+    max_value: int       # 表达式上限（贯穿/钝击极限基准）
     impale: bool
-    total: int           # 未贯穿=rolled，贯穿=rolled+max_value
+    total: int           # 最终伤害（已钳位下限 0）
+    damage_type: str = DAMAGE_IMPALING
+    extreme_damage: bool = False
+    damage_bonus: str = ""      # 归一后的 DB 表达式，无加成为空串
+    bonus_rolled: int = 0       # DB 掷骰结果（极限伤害只取上限不掷 DB）
+    bonus_max: int = 0          # DB 上限
+
+
+def _normalize_damage_bonus(damage_bonus: str) -> str:
+    """伤害加值归一：空/0 视为无加成，去掉前缀 + 便于取上限与掷骰。"""
+    bonus = (damage_bonus or "").strip().upper()
+    if bonus.startswith("+"):
+        bonus = bonus[1:].strip()
+    if not bonus or bonus == "0":
+        return ""
+    return bonus
 
 
 def roll_damage_result(
     expression: str,
     success_level: SuccessLevel,
     rng: Optional[object] = None,
+    *,
+    damage_bonus: str = "",
+    damage_type: str = DAMAGE_IMPALING,
+    is_counterattack: bool = False,
 ) -> DamageResult:
-    """按命中成功等级结算伤害：极难/大成功贯穿（满额+加骰），其余常规掷骰。"""
-    rolled = roll_expression(expression, rng)
+    """按成功等级与伤害类型结算伤害：贯穿加骰、钝击取满、反击锁定常规、DB 独立结算。"""
+    if damage_type not in DAMAGE_TYPES:
+        raise ValueError(f"未知伤害类型: {damage_type}，可选 {sorted(DAMAGE_TYPES)}")
+    bonus = _normalize_damage_bonus(damage_bonus)
     max_value = expression_max(expression)
-    impale = success_level in IMPALE_LEVELS
-    total = (rolled + max_value) if impale else rolled
+    bonus_max = expression_max(bonus) if bonus else 0
+    # 状态：反击伤害上限锁定常规成功，不吃极难/大成功的极限加伤
+    extreme = (not is_counterattack) and success_level in IMPALE_LEVELS
+    if extreme and damage_type == DAMAGE_BLUNT:
+        # 状态：钝击极限=满额武器+DB 上限，不额外掷骰
+        return DamageResult(
+            expression=expression, rolled=0, max_value=max_value,
+            impale=False, total=max(0, max_value + bonus_max),
+            damage_type=damage_type, extreme_damage=True,
+            damage_bonus=bonus, bonus_rolled=0, bonus_max=bonus_max,
+        )
+    rolled = roll_expression(expression, rng)
+    if extreme:
+        # 状态：贯穿极限=满额武器+DB 上限+额外一次武器掷骰，绝不重复掷 DB
+        return DamageResult(
+            expression=expression, rolled=rolled, max_value=max_value,
+            impale=True, total=max(0, max_value + bonus_max + rolled),
+            damage_type=damage_type, extreme_damage=True,
+            damage_bonus=bonus, bonus_rolled=0, bonus_max=bonus_max,
+        )
+    bonus_rolled = roll_expression(bonus, rng) if bonus else 0
     return DamageResult(
         expression=expression, rolled=rolled, max_value=max_value,
-        impale=impale, total=total,
+        impale=False, total=max(0, rolled + bonus_rolled),
+        damage_type=damage_type, extreme_damage=False,
+        damage_bonus=bonus, bonus_rolled=bonus_rolled, bonus_max=bonus_max,
     )
 
 

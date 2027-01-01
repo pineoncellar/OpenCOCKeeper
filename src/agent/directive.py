@@ -64,6 +64,37 @@ def build_present_directive_schema() -> Dict[str, Any]:
                         "type": "string",
                         "description": get_prompt("directive.params.hidden_notes"),
                     },
+                    "combat_state": {
+                        "type": "object",
+                        "description": get_prompt("directive.params.combat_state"),
+                        "properties": {
+                            "active": {
+                                "type": "boolean",
+                                "description": "填 false 收束当前冲突，清空战况便签并卸下在场实体“战斗中”标记",
+                            },
+                            "round_num": {
+                                "type": "integer",
+                                "description": "可选，记录参考轮次",
+                            },
+                            "notes": {
+                                "type": "string",
+                                "description": "可选，1~2 句极简战况便签",
+                            },
+                            "clear_pending_attack": {
+                                "type": "boolean",
+                                "description": "可选，为 true 时清空当前待响应攻击",
+                            },
+                            "acted_ids": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "可选，补充记录本轮非攻击行动的已行动实体 ID",
+                            },
+                            "current_actor": {
+                                "type": "string",
+                                "description": "可选，显式指定下一拍轮到哪位实体",
+                            },
+                        },
+                    },
                 },
                 "required": ["narrative_directive"],
             },
@@ -91,6 +122,11 @@ class NarrativeDirective:
     scene_state: Optional[Dict[str, str]] = None  # 本轮更新后的时空坐标（仅模型填写时存在）
     hidden_notes: str = ""                    # 本轮埋下的隐性后果（存库但不透传 Narrator）
     opened_storylets: List[Dict[str, Any]] = field(default_factory=list)  # 本轮实际翻开的切片（供回合后局部结算）
+    combat_active: bool = False                # 本轮是否处于冲突活跃期（供管线选战斗演播契约）
+    combat_state: Optional[Dict[str, Any]] = None  # 模型交卷的冲突状态指令（active/round_num/notes/clear_pending_attack）
+    combat_context: str = ""                  # 战场回合脉络（纯公开语义事实，透传 Narrator，不含横幅与暗数值）
+    combat_status_line: str = ""              # 单行程序状态条（仅程序拼接在演播之前，绝不进 Narrator 上下文）
+    combat_ended: bool = False                # 本轮是否完成冲突收束（供管线末尾拼冲突结束横幅）
 
 
 def extract_narrative_directive(
@@ -150,6 +186,43 @@ def extract_hidden_notes(arguments: Optional[dict]) -> str:
     if isinstance(value, str):
         return value.strip()
     return ""
+
+
+def extract_combat_state(arguments: Optional[dict]) -> Optional[Dict[str, Any]]:
+    """从收尾调用参数提取冲突状态指令：仅保留合法非空字段，全空返回 None。
+
+    active / clear_pending_attack 仅接受布尔值，round_num 仅接受正整数，
+    notes 仅接受非空字符串并去首尾空白；未知键与非法类型一律丢弃。
+    """
+    if not arguments:
+        return None
+    value = arguments.get("combat_state")
+    if not isinstance(value, dict):
+        return None
+    state: Dict[str, Any] = {}
+    if isinstance(value.get("active"), bool):
+        state["active"] = value["active"]
+    round_num = value.get("round_num")
+    if isinstance(round_num, int) and not isinstance(round_num, bool) and round_num > 0:
+        state["round_num"] = round_num
+    notes = value.get("notes")
+    if isinstance(notes, str) and notes.strip():
+        state["notes"] = notes.strip()
+    if isinstance(value.get("clear_pending_attack"), bool):
+        state["clear_pending_attack"] = value["clear_pending_attack"]
+    acted_raw = value.get("acted_ids")
+    if isinstance(acted_raw, (list, tuple)):
+        acted: List[str] = []
+        for item in acted_raw:
+            eid = str(item or "").strip()
+            if eid and eid not in acted:
+                acted.append(eid)
+        if acted:
+            state["acted_ids"] = acted
+    current_actor = value.get("current_actor")
+    if isinstance(current_actor, str) and current_actor.strip():
+        state["current_actor"] = current_actor.strip()
+    return state or None
 
 
 def extract_ending(arguments: Optional[dict]) -> Tuple[bool, str]:
