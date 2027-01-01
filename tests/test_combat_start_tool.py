@@ -182,6 +182,18 @@ async def test_pipeline_prepends_combat_intro_on_start_turn(storage, world_id, f
     assert result.narration.index(BANNER) < result.narration.index("铁门洞开")
 
 
+async def test_start_turn_does_not_duplicate_status_line(storage, world_id, fake_llm):
+    """开战首轮已有 combat_intro 先攻表，不重复拼 combat_status_line。"""
+    _seed_player(storage, world_id)
+    fake_llm.set_response("smart", _step_start_then_directive())
+    fake_llm.set_response("standard", lambda messages: "铁门洞开，怪物直立而起。")
+    result = await run_narrated_turn(storage, world_id, "我推开铁门")
+    assert result.directive.combat_intro
+    assert result.directive.combat_status_line == ""
+    assert "【第 1 轮｜" not in result.narration
+    assert "先攻：" not in result.narration
+
+
 # ============================================
 # start_combat：扩展敌方面板补注册与“战斗中”Tag
 # ============================================
@@ -286,7 +298,20 @@ async def test_pipeline_keeps_single_director_after_start_combat(storage, world_
     # 本轮 combat_resolve 走规则内核：格斗 52 REGULAR 命中，1D8 伤害 4 → 怪物 13→9
     assert storage.get_entity(world_id, "缝合胚蜕")["hp"] == 9
     assert second.directive.combat_active is True
-    assert second.narration == "剑锋与触须在冷库中绞杀。"
+    # 持续冲突轮：前置拼 1 行程序状态条，正文紧随其后
+    status_line = second.directive.combat_status_line
+    assert status_line.startswith("【第 1 轮｜")
+    assert status_line.count("\n") == 0
+    assert "先攻：" in status_line
+    assert second.narration == f"{status_line}\n\n剑锋与触须在冷库中绞杀。"
+    # 状态条绝不进入 Narrator 上下文
+    narrator_users = [
+        c["messages"][1]["content"]
+        for c in fake_llm.calls if c["tier"] == "standard"
+    ]
+    assert status_line not in narrator_users[-1]
+    assert "【第 1 轮｜" not in narrator_users[-1]
+    assert "【战场回合脉络】" in narrator_users[-1]
 
     # Narrator 走战斗动作演播契约（非探索期常规演播）
     narrator_systems = [

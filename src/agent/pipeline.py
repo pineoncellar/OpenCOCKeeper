@@ -22,6 +22,7 @@ from src.agent.directive import (
     ENDING_TYPES,
     NarrativeDirective,
 )
+from src.agent.combat import render_combat_outro
 from src.agent import storylets as storylets_runtime
 from src.agent.director import Director
 from src.agent.narrator import Narrator, narrate_with_profile
@@ -297,11 +298,18 @@ async def run_narrated_turn(
     narration = await narrate_with_profile(
         narrator, directive, recent=recent, action=action, world_id=world_id,
         combat=combat_narration, table_profile=table_profile,
+        combat_context=getattr(directive, "combat_context", ""),
     )
-    # 状态：开战公告为程序横幅——直接拼接在叙事之前，绝不注入 Narrator 上下文
+    # 状态：开战公告与状态条均为程序横幅——直接拼接在叙事之前，绝不注入 Narrator 上下文
     combat_intro = (getattr(directive, "combat_intro", "") or "").strip()
+    combat_status_line = (getattr(directive, "combat_status_line", "") or "").strip()
     if combat_intro:
         narration = f"{combat_intro}\n\n{narration}"
+    elif combat_status_line:
+        narration = f"{combat_status_line}\n\n{narration}"
+    # 状态：冲突收束横幅拼在演播末尾，同样不进 Narrator 上下文
+    if getattr(directive, "combat_ended", False):
+        narration = f"{narration}\n\n{render_combat_outro()}"
     logger.info(
         "Narrator 演播完成 world=%s turn=%s 叙事长度=%d",
         world_id, directive.turn_num, len(narration),

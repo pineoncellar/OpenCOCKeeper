@@ -124,6 +124,9 @@ class NarrativeDirective:
     opened_storylets: List[Dict[str, Any]] = field(default_factory=list)  # 本轮实际翻开的切片（供回合后局部结算）
     combat_active: bool = False                # 本轮是否处于冲突活跃期（供管线选战斗演播契约）
     combat_state: Optional[Dict[str, Any]] = None  # 模型交卷的冲突状态指令（active/round_num/notes/clear_pending_attack）
+    combat_context: str = ""                  # 战场回合脉络（纯公开语义事实，透传 Narrator，不含横幅与暗数值）
+    combat_status_line: str = ""              # 单行程序状态条（仅程序拼接在演播之前，绝不进 Narrator 上下文）
+    combat_ended: bool = False                # 本轮是否完成冲突收束（供管线末尾拼冲突结束横幅）
 
 
 def extract_narrative_directive(

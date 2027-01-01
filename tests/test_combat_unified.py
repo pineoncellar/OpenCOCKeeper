@@ -13,9 +13,15 @@ from __future__ import annotations
 
 import pytest
 
-from src.agent import Director
+from src.agent import Director, Narrator
 from src.agent.assembler import assemble
-from src.agent.combat import BATTLE_TAG, read_combat
+from src.agent.combat import (
+    BATTLE_TAG,
+    read_combat,
+    render_combat_narrator_context,
+    render_combat_status_line,
+)
+from src.agent.pipeline import run_narrated_turn
 from src.core.prompts import get_prompt
 
 
@@ -750,6 +756,65 @@ async def test_reaction_round_marks_only_enemy_and_round_rolls_over(storage, wor
     assert cc3["current_actor"] == "player_01"
 
 
+async def test_explicit_round_num_does_not_double_increment_on_rollover(
+    storage, world_id, fake_llm,
+):
+    """第 1 轮末位行动完毕且 Director 显式传 round_num=2 时，落库准确为 2 不跳到 3。"""
+    _seed_pc(storage, world_id)
+    _make_npc(storage, world_id, "monster", "缝合胚蜕", hp=20)
+
+    # 第 1 轮：开战，PC 先攻位当前回合
+    await _run_turn(
+        storage, world_id, fake_llm,
+        [
+            [_call("c1", "start_combat", {
+                "participant_ids": ["player_01", "monster"],
+            })],
+            [_present("### 规则裁决\n- 冲突爆发。")],
+        ],
+        "我拔剑迎上去", rng=SeqRng([]),
+    )
+
+    # 第 2 轮：PC 出手，记为已行动，轮到怪物
+    await _run_turn(
+        storage, world_id, fake_llm,
+        [
+            [_call("c1", "combat_resolve", {
+                "action": "strike",
+                "attacker_id": "player_01", "target_id": "monster",
+                "attack_skill": "格斗", "defense": "none",
+                "damage_expression": "1D6",
+            })],
+            [_present("### 规则裁决\n- 长剑砍中怪物。")],
+        ],
+        "我挥剑砍向怪物", rng=SeqRng([5, 2, 3]),
+    )
+    cc2 = read_combat(storage, world_id)
+    assert cc2["round_num"] == 1
+    assert cc2["acted_ids"] == ["player_01"]
+
+    # 第 3 轮：怪物末位行动完毕（整轮可行动者全动完），Director 显式升轮为 2
+    await _run_turn(
+        storage, world_id, fake_llm,
+        [
+            [_call("c1", "combat_resolve", {
+                "action": "strike",
+                "attacker_id": "monster", "target_id": "player_01",
+                "attack_skill": "斗殴", "defense": "none",
+                "damage_expression": "1D6",
+            })],
+            [_present(
+                "### 规则裁决\n- 怪物利爪扫中玩家，第 1 轮结束。",
+                combat_state={"round_num": 2},
+            )],
+        ],
+        "我硬吃这一击", rng=SeqRng([3, 2, 4]),
+    )
+    cc3 = read_combat(storage, world_id)
+    assert cc3["round_num"] == 2
+    assert cc3["acted_ids"] == []
+
+
 async def test_special_action_counts_as_acted_and_rollback_restores_progress(
     storage, world_id, fake_llm,
 ):
@@ -791,3 +856,271 @@ async def test_special_action_counts_as_acted_and_rollback_restores_progress(
     assert cc_back["acted_ids"] == []
     assert cc_back["current_actor"] == "player_01"
     assert cc_back["round_num"] == 1
+
+
+# ============================================
+# 10. 公开状态展示：零敌方暗数值泄露
+# ============================================
+
+# 敌方暗数据哨兵值：选用与轮次/骰值不重叠的数字，便于断言零泄露
+_LEAK_HP = "27"
+_LEAK_DEX = "43"
+_LEAK_SKILL = "61"
+
+
+def test_public_combat_renderers_never_leak_enemy_hidden_stats(storage, world_id):
+    """状态条与回合脉络只用公开名称与公开状态，绝不泄露敌方 HP/护甲/DEX/技能值或实体 ID。"""
+    _seed_pc(storage, world_id)
+    _make_npc(
+        storage, world_id, "monster", "缝合胚蜕", hp=int(_LEAK_HP),
+        skills={
+            "DEX": int(_LEAK_DEX), "格斗": int(_LEAK_SKILL), "斗殴": int(_LEAK_SKILL),
+            "ARMOR": 6, "护甲": 6, "闪避": 47,
+        },
+    )
+    storage.set_combat_runtime(world_id, {
+        "in_combat": True,
+        "round_num": 3,
+        "turn_order": [
+            {"entity_id": "player_01", "dex": 65, "effective_dex": 65, "ready_gun": False},
+            {"entity_id": "monster", "dex": int(_LEAK_DEX),
+             "effective_dex": int(_LEAK_DEX), "ready_gun": False},
+        ],
+        "acted_ids": ["player_01"],
+        "current_actor": "monster",
+        "pending_attack": {
+            "attacker_id": "monster", "target_id": "player_01",
+            "attack_skill": "斗殴", "damage_expression": "1D4",
+            "threat": "利爪撕咬",
+        },
+    })
+    entities = {e["id"]: e for e in storage.get_entities(world_id)}
+    cc = read_combat(storage, world_id)
+    line = render_combat_status_line(storage, world_id, cc, entities)
+    ctx = render_combat_narrator_context(storage, world_id, {}, cc, entities)
+
+    assert line.startswith("【第 3 轮｜等待应对：缝合胚蜕的攻击】")
+    assert "先攻：" in line and "洪亭" in line and "缝合胚蜕" in line
+    assert "第 3 轮先攻现状：" in ctx
+    assert "利爪撕咬" in ctx
+    # 状态：绝不含横幅排版符与敌方隐藏数值
+    assert "————" not in ctx
+    for text in (line, ctx):
+        assert text != ""
+        for leaked in (
+            _LEAK_HP, _LEAK_DEX, _LEAK_SKILL, "47", "HP", "护甲", "ARMOR",
+            "DEX", "格斗", "斗殴", "闪避", "monster", "player_01", "1D4",
+        ):
+            assert leaked not in text
+
+
+def test_status_line_marks_public_order_and_switches_header(storage, world_id):
+    """状态条头部区分玩家回合与等待应对，先攻序标注 ◀ / 已倒下，非冲突态返回空串。"""
+    _seed_pc(storage, world_id)
+    _make_npc(storage, world_id, "monster", "缝合胚蜕", hp=0)
+    entities = {e["id"]: e for e in storage.get_entities(world_id)}
+    order = [
+        {"entity_id": "player_01", "dex": 65, "effective_dex": 65, "ready_gun": False},
+        {"entity_id": "monster", "dex": 40, "effective_dex": 40, "ready_gun": False},
+    ]
+    storage.set_combat_runtime(world_id, {
+        "in_combat": True, "round_num": 2, "turn_order": order,
+        "acted_ids": [], "current_actor": "player_01",
+    })
+    line = render_combat_status_line(
+        storage, world_id, read_combat(storage, world_id), entities,
+    )
+    assert line.startswith("【第 2 轮｜洪亭的回合】")
+    assert "洪亭（◀）" in line and "缝合胚蜕（已倒下）" in line
+
+    # 挂起攻击时头部切换为等待应对
+    storage.set_combat_runtime(world_id, {
+        "in_combat": True, "round_num": 2, "turn_order": order,
+        "acted_ids": ["player_01"], "current_actor": "monster",
+        "pending_attack": {
+            "attacker_id": "monster", "target_id": "player_01",
+            "attack_skill": "斗殴", "damage_expression": "1D4",
+        },
+    })
+    line2 = render_combat_status_line(
+        storage, world_id, read_combat(storage, world_id), entities,
+    )
+    assert line2.startswith("【第 2 轮｜等待应对：缝合胚蜕的攻击】")
+    assert "洪亭（已行动）" in line2
+
+    # 非冲突态不输出状态条
+    storage.set_combat_runtime(world_id, {})
+    assert render_combat_status_line(
+        storage, world_id, read_combat(storage, world_id), entities,
+    ) == ""
+
+
+# ============================================
+# 11. 管线状态条 / 冲突收束横幅
+# ============================================
+
+async def test_pipeline_status_line_outro_and_resume_exploration(
+    storage, world_id, fake_llm,
+):
+    """持续冲突轮前置 1 行状态条且不入 Narrator 上下文；收束轮末尾拼冲突结束横幅；
+    下一探索轮恢复常规演播、无状态条。"""
+    _seed_pc(storage, world_id)
+    # 骰序：第 3 轮 怪物 32 命中 + 玩家 78 闪避失败 + 1D6 伤害 4；第 4 轮 玩家 52 命中 + 1D6 伤害 3
+    director = Director(
+        storage, llm=fake_llm.call, rng=SeqRng([3, 2, 7, 8, 4, 5, 2, 3]),
+    )
+    narrator = Narrator(llm=fake_llm.call)
+
+    # 第 1 轮：开战（仅拼开场公告，不重复拼状态条）
+    fake_llm.set_response("smart", _sequence([
+        [_call("c1", "start_combat", {
+            "participant_ids": ["player_01", "monster"],
+            "new_entities": [dict(_MONSTER_SPEC)],
+        })],
+        [_present("### 规则裁决\n- 冲突爆发。")],
+    ]))
+    fake_llm.set_response("standard", "怪物从阴影里直起。")
+    t1 = await run_narrated_turn(
+        storage, world_id, "我拔剑迎上", director=director, narrator=narrator,
+    )
+    assert t1.directive.combat_intro
+    assert t1.directive.combat_status_line == ""
+    assert t1.narration == f"{t1.directive.combat_intro}\n\n怪物从阴影里直起。"
+
+    # 第 2 轮：怪物挂起攻击 → 状态条为“等待应对”
+    fake_llm.set_response("smart", _sequence([
+        [_call("c1", "combat_resolve", {
+            "action": "suspend",
+            "attacker_id": "monster", "target_id": "player_01",
+            "attack_skill": "斗殴", "damage_expression": "1D6",
+            "threat": "利爪撕咬",
+        })],
+        [_present("### 规则裁决\n- 怪物扑来，攻击挂起。")],
+    ]))
+    fake_llm.set_response("standard", "利爪破空而至。")
+    t2 = await run_narrated_turn(
+        storage, world_id, "我紧盯扑来的怪物", director=director, narrator=narrator,
+    )
+    status2 = t2.directive.combat_status_line
+    assert status2.startswith("【第 1 轮｜等待应对：缝合胚蜕的攻击】")
+    assert status2.count("\n") == 0 and "先攻：" in status2
+    assert t2.narration == f"{status2}\n\n利爪破空而至。"
+    user2 = [
+        c["messages"][1]["content"] for c in fake_llm.calls if c["tier"] == "standard"
+    ][-1]
+    # 状态：状态条绝不进 Narrator 上下文，脉络只给公开语义事实
+    assert status2 not in user2
+    assert "【第 1 轮｜" not in user2
+    assert "【战场回合脉络】" in user2
+    assert _LEAK_HP not in user2 and _LEAK_DEX not in user2 and _LEAK_SKILL not in user2
+
+    # 第 3 轮：玩家声明闪避 → 状态条切换为玩家回合
+    fake_llm.set_response("smart", _sequence([
+        [_call("c1", "combat_resolve", {
+            "action": "strike",
+            "attacker_id": "monster", "target_id": "player_01",
+            "defense": "dodge",
+        })],
+        [_present("### 规则裁决\n- 玩家勉强避开利爪。")],
+    ]))
+    fake_llm.set_response("standard", "你侧身滚开，利爪擦过肩头。")
+    t3 = await run_narrated_turn(
+        storage, world_id, "我向侧方扑开", director=director, narrator=narrator,
+    )
+    assert storage.get_entity(world_id, "player_01")["hp"] == 8
+    status3 = t3.directive.combat_status_line
+    # 第 2 轮：整轮可行动者已全部动完，自动回卷到下一轮并轮到玩家
+    assert status3.startswith("【第 2 轮｜洪亭的回合】")
+    assert "洪亭（◀）" in status3
+    assert t3.narration == f"{status3}\n\n你侧身滚开，利爪擦过肩头。"
+
+    # 第 4 轮：玩家反击并收束冲突 → 演播末尾拼冲突结束横幅
+    fake_llm.set_response("smart", _sequence([
+        [_call("c1", "combat_resolve", {
+            "action": "strike",
+            "attacker_id": "player_01", "target_id": "monster",
+            "attack_skill": "格斗", "defense": "none",
+            "damage_expression": "1D6",
+        })],
+        [_present(
+            "### 规则裁决\n- 怪物退去，冲突收束。",
+            combat_state={"active": False},
+        )],
+    ]))
+    fake_llm.set_response("standard", "剑锋逼退怪物，走廊安静下来。")
+    t4 = await run_narrated_turn(
+        storage, world_id, "我挥剑逼退怪物", director=director, narrator=narrator,
+    )
+    assert t4.directive.combat_ended is True
+    assert t4.directive.combat_status_line == ""
+    assert t4.narration == (
+        "剑锋逼退怪物，走廊安静下来。\n\n————冲突结束————"
+    )
+    assert storage.get_combat_runtime(world_id) == {}
+
+    # 第 5 轮：探索轮恢复常规演播，无状态条与横幅
+    fake_llm.set_response("smart", _sequence([
+        [_present("### 规则裁决\n- 走廊重归寂静。")],
+    ]))
+    fake_llm.set_response("standard", "[废弃医院 - 走廊 - 深夜] 你扶着墙慢慢喘气。")
+    t5 = await run_narrated_turn(
+        storage, world_id, "我靠着墙喘气", director=director, narrator=narrator,
+    )
+    assert t5.directive.combat_status_line == ""
+    assert t5.directive.combat_ended is False
+    assert t5.narration == "[废弃医院 - 走廊 - 深夜] 你扶着墙慢慢喘气。"
+    assert "————冲突结束————" not in t5.narration
+
+
+async def test_pipeline_pending_status_line_never_enters_narrator_context(
+    storage, world_id, fake_llm,
+):
+    """挂起等待应对的持续冲突轮同样只前置 1 行状态条，且不入 Narrator 上下文。"""
+    _seed_pc(storage, world_id)
+    director = Director(storage, llm=fake_llm.call, rng=SeqRng([]))
+    narrator = Narrator(llm=fake_llm.call)
+
+    # 第 1 轮：开战 + 挂起（本轮只拼开场公告）
+    fake_llm.set_response("smart", _sequence([
+        [_call("c1", "start_combat", {
+            "participant_ids": ["player_01", "monster"],
+            "new_entities": [dict(_MONSTER_SPEC)],
+        })],
+        [_call("c2", "combat_resolve", {
+            "action": "suspend",
+            "attacker_id": "monster", "target_id": "player_01",
+            "attack_skill": "斗殴", "damage_expression": "1D6",
+            "threat": "利爪撕咬",
+        })],
+        [_present("### 规则裁决\n- 怪物袭来，攻击挂起。")],
+    ]))
+    fake_llm.set_response("standard", "怪物嘶吼着扑来。")
+    t1 = await run_narrated_turn(
+        storage, world_id, "我举剑迎向怪物", director=director, narrator=narrator,
+    )
+    assert t1.directive.combat_intro and t1.directive.combat_status_line == ""
+
+    # 第 2 轮：玩家声明防御 → 敌方挂起结算后仍活跃，前置状态条拼在叙事之前
+    fake_llm.set_response("smart", _sequence([
+        [_call("c1", "combat_resolve", {
+            "action": "suspend",
+            "attacker_id": "monster", "target_id": "player_01",
+            "attack_skill": "斗殴", "damage_expression": "1D6",
+            "threat": "再次扑咬",
+        })],
+        [_present("### 规则裁决\n- 怪物再度扑咬，攻击挂起。")],
+    ]))
+    fake_llm.set_response("standard", "利爪再度扫来。")
+    t2 = await run_narrated_turn(
+        storage, world_id, "我侧身周旋", director=director, narrator=narrator,
+    )
+    assert t2.directive.combat_status_line.startswith(
+        "【第 1 轮｜等待应对：缝合胚蜕的攻击】"
+    )
+    assert t2.narration == f"{t2.directive.combat_status_line}\n\n利爪再度扫来。"
+    user2 = [
+        c["messages"][1]["content"] for c in fake_llm.calls if c["tier"] == "standard"
+    ][-1]
+    assert t2.directive.combat_status_line not in user2
+    assert "当前等待：缝合胚蜕的攻击回合（再次扑咬）" in user2
+

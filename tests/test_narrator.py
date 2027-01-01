@@ -209,6 +209,26 @@ def test_build_narrator_messages_injects_table_profile():
     assert "【玩家风格侧写】" not in blank[1]["content"]
 
 
+def test_build_narrator_messages_injects_combat_context():
+    """非空战场回合脉络注入 user，位置在大纲之后、检定权威区之前；默认不注入。"""
+    ctx = "当前等待：第 1 轮，正式轮到 洪亭 的主动回合，等待玩家宣告本轮行动。"
+    messages = build_narrator_messages(
+        _make_directive(checks=[_CHECK]), action="行动", combat=True,
+        combat_context=ctx,
+    )
+    user = messages[1]["content"]
+    assert f"【战场回合脉络】\n{ctx}" in user
+    assert (
+        user.index("【叙事决策大纲】")
+        < user.index("【战场回合脉络】")
+        < user.index("【检定结果权威区】")
+    )
+    # 默认空串/纯空白不产生空章节
+    assert "【战场回合脉络】" not in build_narrator_messages(_make_directive())[1]["content"]
+    blank = build_narrator_messages(_make_directive(), combat_context="   ")
+    assert "【战场回合脉络】" not in blank[1]["content"]
+
+
 async def test_run_narrated_turn_passes_table_profile_to_narrator(
     storage, world_id, fake_llm,
 ):
@@ -238,6 +258,40 @@ class _LegacyNarrator:
         world_id="", ending=None, combat=False,
     ):
         return "旧桩叙事"
+
+
+async def test_narrate_with_profile_passes_combat_context_when_supported():
+    """新签名 Narrator 收 combat_context：透传战场回合脉络。"""
+    from src.agent.narrator import narrate_with_profile
+
+    seen = {}
+
+    class _NewNarrator:
+        async def narrate(
+            self, directive, *, table_profile="", combat_context="",
+        ):
+            seen["table_profile"] = table_profile
+            seen["combat_context"] = combat_context
+            return "新桩叙事"
+
+    text = await narrate_with_profile(
+        _NewNarrator(), _make_directive(),
+        table_profile="侧写", combat_context="第 1 轮先攻现状：洪亭（◀）",
+    )
+    assert text == "新桩叙事"
+    assert seen["table_profile"] == "侧写"
+    assert seen["combat_context"] == "第 1 轮先攻现状：洪亭（◀）"
+
+
+async def test_narrate_with_profile_compat_legacy_narrator_rejects_combat_context():
+    """老桩 narrate 不接受 combat_context 时不透传，仍可正常演播。"""
+    from src.agent.narrator import narrate_with_profile
+
+    text = await narrate_with_profile(
+        _LegacyNarrator(), _make_directive(),
+        table_profile="侧写", combat_context="【战场回合脉络占位】",
+    )
+    assert text == "旧桩叙事"
 
 
 async def test_run_narrated_turn_compat_legacy_narrator(storage, world_id, fake_llm):

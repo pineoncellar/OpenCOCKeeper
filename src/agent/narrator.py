@@ -142,6 +142,7 @@ def build_narrator_messages(
     ending: bool = False,
     combat: bool = False,
     table_profile: str = "",
+    combat_context: str = "",
 ) -> List[dict]:
     """构造 Narrator 的 system + user 消息，可直接喂 llm。
 
@@ -151,7 +152,8 @@ def build_narrator_messages(
     ending=True 时改用 NARRATOR_ENDING_SYSTEM 终局演播契约，并注入【结局类型】；
     combat=True 时改用战斗专用演播契约（去场景报幕、短句高密度、聚焦行动主体），
     且 action 为 None 表示本轮由 NPC 自主行动（不交还主动权）；
-    table_profile 非空时注入【玩家风格侧写】，供演播调节笔触快慢与情感克制度。
+    table_profile 非空时注入【玩家风格侧写】，供演播调节笔触快慢与情感克制度；
+    combat_context 非空时注入【战场回合脉络】，供战斗轮明确下一拍归属。
     """
     handoff = (directive.narrative_directive or "").strip() or "（本轮无手记）"
     if recent_text is None:
@@ -169,6 +171,10 @@ def build_narrator_messages(
     profile = (table_profile or "").strip()
     if profile:
         user.append(f"【玩家风格侧写】\n{profile}")
+    # 状态：战场回合脉络位于大纲之后、检定结果权威区之前
+    ctx = (combat_context or "").strip()
+    if ctx:
+        user.append(f"【战场回合脉络】\n{ctx}")
     user += [
         f"【检定结果权威区】\n{checks_text}",
         f"【近程对话历史】\n{recent_text}",
@@ -188,23 +194,31 @@ async def narrate_with_profile(
     directive,
     *,
     table_profile: str = "",
+    combat_context: str = "",
     **kwargs: Any,
 ) -> str:
-    """兼容调用 narrator.narrate：仅当对象签名接受 table_profile 时才透传。
+    """兼容调用 narrator.narrate：仅当对象签名接受对应关键字时才透传。
 
     老测试桩与第三方假 Narrator 可能只收旧关键字参数，签名探测避免破坏既有桩。
     """
     narrate = narrator.narrate
     accepts_profile = False
+    accepts_combat_context = False
     try:
-        sig = inspect.signature(narrate)
-        accepts_profile = "table_profile" in sig.parameters or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        params = inspect.signature(narrate).parameters
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
+        accepts_profile = "table_profile" in params or has_var_kw
+        accepts_combat_context = "combat_context" in params or has_var_kw
     except (TypeError, ValueError):
-        accepts_profile = False  # 状态：无法反射签名时按旧契约调用，防止兼容性倒退
+        # 状态：无法反射签名时按旧契约调用，防止兼容性倒退
+        accepts_profile = False
+        accepts_combat_context = False
     if accepts_profile:
         kwargs["table_profile"] = table_profile
+    if accepts_combat_context:
+        kwargs["combat_context"] = combat_context
     return await narrate(directive, **kwargs)
 
 
@@ -257,6 +271,7 @@ class Narrator:
         world_id: str = "",
         combat: bool = False,
         table_profile: str = "",
+        combat_context: str = "",
     ) -> str:
         """把一份《叙事决策大纲》翻译成玩家叙事文本。
 
@@ -266,6 +281,7 @@ class Narrator:
         combat=True 时走战斗专用演播契约（去场景报幕、短句高密度）；
         world_id 为可选项，提供时 LLM trace 按世界隔离写入；
         table_profile 非空时注入【玩家风格侧写】（Narrator 保持无状态，不读 storage）；
+        combat_context 非空时注入【战场回合脉络】（纯公开语义事实）；
         LLM 失败或产出空文本抛 NarratorError。
         """
         if ending is None:
@@ -278,6 +294,7 @@ class Narrator:
             ending=ending,
             combat=combat,
             table_profile=table_profile,
+            combat_context=combat_context,
         )
         # 状态：发布 LLM 请求事件到 TraceBus（含完整 messages），供 WebUI 展示演播提示词
         await get_trace_bus().publish(make_llm_request_event(

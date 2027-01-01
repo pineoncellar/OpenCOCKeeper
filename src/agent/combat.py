@@ -245,6 +245,7 @@ def sync_round_progress(
     *,
     newly_acted: Optional[List[str]] = None,
     explicit_current: Optional[str] = None,
+    round_advanced: bool = False,
 ) -> dict:
     """纯计算推进本轮行动进度：并入已行动者、整轮走完自动回卷并定当前回合归属。"""
     out = dict(cc or {})
@@ -268,11 +269,12 @@ def sync_round_progress(
             eid for eid in order if not _incapacitated((entities or {}).get(eid))
         ]
         if movable and all(eid in acted for eid in movable):
-            try:
-                out["round_num"] = int(out.get("round_num") or 1) + 1
-            except (TypeError, ValueError):
-                out["round_num"] = 2
             out["acted_ids"] = []
+            if not round_advanced:
+                try:
+                    out["round_num"] = int(out.get("round_num") or 1) + 1
+                except (TypeError, ValueError):
+                    out["round_num"] = 2
     if suspended:
         out["current_actor"] = suspended
     else:
@@ -362,6 +364,161 @@ def render_combat_intro(storage, world_id: str, cc: dict) -> str:
     if not order:
         return banner
     return f"{banner}\n\n{title}\n{order}"
+
+
+def render_combat_outro() -> str:
+    """渲染冲突结束横幅：纯程序拼装，绝不注入 Narrator 上下文。"""
+    text = (get_prompt("combat.outro_banner", default="————冲突结束————") or "").strip()
+    return text or "————冲突结束————"
+
+
+def _public_name(entities: Optional[Dict[str, dict]], entity_id: str) -> str:
+    """取实体公开名称：缺失回退实体 ID，绝不回传 HP/护甲/技能等暗数值。"""
+    entity = (entities or {}).get(entity_id) or {}
+    name = str(entity.get("name") or "").strip()
+    return name or str(entity_id or "未知")
+
+
+def _public_order_seq(cc: dict, entities: Dict[str, dict]) -> str:
+    """渲染纯玩家公开视角的先攻序列：仅名字 + 公开状态标注（已倒下/◀/已行动）。"""
+    order = [entry for entry in ((cc or {}).get("turn_order") or []) if isinstance(entry, dict)]
+    if not order:
+        return ""
+    acted = set(_normalize_acted_ids((cc or {}).get("acted_ids")))
+    current_actor = str((cc or {}).get("current_actor") or "").strip() or (
+        next_unacted_actor(cc or {}, entities or {}) or ""
+    )
+    seq: List[str] = []
+    for entry in order:
+        eid = str(entry.get("entity_id") or "").strip()
+        if not eid:
+            continue
+        entity = (entities or {}).get(eid)
+        if entity is not None and _incapacitated(entity):
+            mark = "（已倒下）"
+        elif eid == current_actor:
+            mark = "（◀）"
+        elif eid in acted:
+            mark = "（已行动）"
+        else:
+            mark = ""
+        seq.append(f"{_public_name(entities, eid)}{mark}")
+    return " → ".join(seq)
+
+
+def render_combat_status_line(
+    storage,
+    world_id: str,
+    cc: dict,
+    entities: Optional[Dict[str, dict]] = None,
+) -> str:
+    """渲染单行程序状态条（第 X 轮｜等待应对/某人的回合 + 公开先攻序）。
+
+    状态：仅冲突活跃且存在先攻或挂起攻击时返回，否则空串；纯程序拼装，绝不注入
+    Narrator 上下文，且只含公开名称与公开状态，零敌方 HP/护甲/DEX/技能数值。
+    """
+    cc = cc or {}
+    if not cc.get("in_combat"):
+        return ""
+    pending_raw = cc.get("pending_attack")
+    pending = pending_raw if isinstance(pending_raw, dict) and pending_raw else None
+    if not (cc.get("turn_order") or pending):
+        return ""
+    if entities is None:
+        entities = {e["id"]: e for e in storage.get_entities(world_id)}
+    try:
+        round_num = int(cc.get("round_num") or 1)
+    except (TypeError, ValueError):
+        round_num = 1
+    current_actor = str(cc.get("current_actor") or "").strip()
+    if pending:
+        atk_name = _public_name(entities, str(pending.get("attacker_id") or ""))
+        line = f"【第 {round_num} 轮｜等待应对：{atk_name}的攻击】"
+    elif current_actor:
+        cur_name = _public_name(entities, current_actor)
+        line = f"【第 {round_num} 轮｜{cur_name}的回合】"
+    else:
+        line = f"【第 {round_num} 轮｜冲突进行中】"
+    seq = _public_order_seq(cc, entities)
+    if seq:
+        line = f"{line} 先攻：{seq}"
+    return line
+
+
+def _settled_turn_line(cc: dict, entities: Dict[str, dict]) -> str:
+    """渲染刚结算归属：第 N 轮 · 某人的回合；无归属时返回空串。"""
+    pending_raw = (cc or {}).get("pending_attack")
+    pending = pending_raw if isinstance(pending_raw, dict) and pending_raw else None
+    actor = str((pending or {}).get("attacker_id") or "").strip() or str(
+        (cc or {}).get("current_actor") or ""
+    ).strip()
+    if not actor:
+        return ""
+    try:
+        round_num = int((cc or {}).get("round_num") or 1)
+    except (TypeError, ValueError):
+        round_num = 1
+    return f"刚结算：第 {round_num} 轮 · {_public_name(entities, actor)}的回合"
+
+
+def render_combat_narrator_context(
+    storage,
+    world_id: str,
+    prev_cc: dict,
+    next_cc: dict,
+    entities: Optional[Dict[str, dict]] = None,
+) -> str:
+    """渲染【战场回合脉络】：喂给 Narrator 的纯公开语义事实（含下一拍落点）。
+
+    状态：绝不含横幅排版符号（————）与敌方隐藏 HP/护甲/技能数值。
+    """
+    prev_cc = prev_cc or {}
+    next_cc = next_cc or {}
+    prev_active = bool(prev_cc.get("in_combat"))
+    next_active = bool(next_cc.get("in_combat"))
+    if not prev_active and not next_active:
+        return ""
+    if entities is None:
+        entities = {e["id"]: e for e in storage.get_entities(world_id)}
+    settled = _settled_turn_line(prev_cc, entities)
+    lines: List[str] = []
+    if prev_active and not next_active:
+        if settled:
+            lines.append(settled)
+        lines.append("当前状态：冲突已正式收束，恢复常规探索节奏。")
+        return "\n".join(lines)
+    try:
+        next_round = int(next_cc.get("round_num") or 1)
+    except (TypeError, ValueError):
+        next_round = 1
+    if prev_active:
+        if settled:
+            lines.append(settled)
+    else:
+        lines.append(f"刚结算：冲突爆发（第 {next_round} 轮开局）")
+    seq = _public_order_seq(next_cc, entities)
+    if seq:
+        lines.append(f"第 {next_round} 轮先攻现状：{seq}")
+    pending_raw = next_cc.get("pending_attack")
+    pending = pending_raw if isinstance(pending_raw, dict) and pending_raw else None
+    current_actor = str(next_cc.get("current_actor") or "").strip()
+    if pending:
+        atk_name = _public_name(entities, str(pending.get("attacker_id") or ""))
+        threat = str(pending.get("threat") or "").strip() or "正在袭来"
+        lines.append(
+            f"当前等待：{atk_name}的攻击回合（{threat}）——"
+            f"等待玩家对本次攻击做出防御反应（非玩家主动回合）。"
+        )
+    elif current_actor:
+        cur_name = _public_name(entities, current_actor)
+        if ((entities or {}).get(current_actor) or {}).get("type") == "PC":
+            lines.append(
+                f"当前等待：第 {next_round} 轮，正式轮到 {cur_name} 的主动回合，"
+                f"等待玩家宣告本轮行动。"
+            )
+        else:
+            lines.append(f"当前等待：下一顺位为 {cur_name} 的回合。")
+    return "\n".join(lines)
 
 
 def is_combat_active(cc: dict, entities: Dict[str, dict]) -> bool:

@@ -20,6 +20,8 @@ from src.agent.combat import (
     BATTLE_TAG,
     read_combat,
     render_combat_intro,
+    render_combat_narrator_context,
+    render_combat_status_line,
     sync_round_progress,
 )
 from src.agent.loop import _brief, build_default_runner, run_tool_loop
@@ -251,6 +253,12 @@ class Director:
                     view_entities,
                     newly_acted=newly_acted,
                     explicit_current=(combat_state or {}).get("current_actor"),
+                    round_advanced=bool(
+                        combat_state
+                        and "round_num" in combat_state
+                        and int(combat_state["round_num"])
+                        > int(prev_combat.get("round_num") or 1)
+                    ),
                 )
         if next_combat_runtime != raw_prev_combat:
             context_data["combat_runtime"] = next_combat_runtime
@@ -280,11 +288,26 @@ class Director:
             combat_intro = render_combat_intro(
                 self._storage, world_id, runner.battlefield
             )
+        # 状态：落库后读取最终战况与最新实体表，组装本轮回合脉络与状态条
+        final_combat = read_combat(self._storage, world_id)
+        latest_entities = {
+            entity["id"]: entity for entity in self._storage.get_entities(world_id)
+        }
+        combat_ended = bool(
+            prev_combat.get("in_combat") and not final_combat.get("in_combat")
+        )
+        combat_context = render_combat_narrator_context(
+            self._storage, world_id, prev_combat, final_combat, latest_entities
+        )
         combat_active = bool(
             runner.battlefield
             or runner.combat_resolved
             or raw_prev_combat.get("in_combat")
             or next_combat_runtime.get("in_combat")
+        )
+        # 状态：开战首轮已有 combat_intro 先攻表，不重复拼状态条
+        combat_status_line = "" if combat_intro else render_combat_status_line(
+            self._storage, world_id, final_combat, latest_entities
         )
         return NarrativeDirective(
             state_changes=record["state_diff"],
@@ -300,4 +323,7 @@ class Director:
             opened_storylets=list(runner.opened_storylets),
             combat_active=combat_active,
             combat_state=combat_state,
+            combat_context=combat_context,
+            combat_status_line=combat_status_line,
+            combat_ended=combat_ended,
         )
