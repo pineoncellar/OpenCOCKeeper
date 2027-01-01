@@ -76,6 +76,7 @@ class CombatResolveInput:
     surprise: bool = False
     outnumbered: bool = False
     defense_bonus_penalty_dice: int = 0
+    threat: str = ""
 
 
 def _require_text(value, name: str) -> str:
@@ -187,6 +188,7 @@ def parse_combat_resolve(raw: dict) -> CombatResolveInput:
         surprise=_normalize_dry_run(raw.get("surprise", False)),
         outnumbered=_normalize_dry_run(raw.get("outnumbered", False)),
         defense_bonus_penalty_dice=int(defense_bpd),
+        threat=str(raw.get("threat") or "").strip(),
     )
 
 
@@ -852,6 +854,7 @@ def _resolve_suspend(storage, p: CombatResolveInput, rng) -> dict:
             "shots": p.shots,
             "surprise": p.surprise,
             "outnumbered": p.outnumbered,
+            "threat": p.threat,
         },
         "state_diff": empty_diff(),
         "summary_for_agent": (
@@ -959,12 +962,16 @@ def build_combat_resolve_schema() -> Dict[str, Any]:
             "maneuver_kind": {"type": "string", "description": "战技类型描述（绊摔/擒抱/缴械等）"},
             "dry_run": {
                 "type": "boolean",
-                "description": "仅 strike 生效；true 时只试算掷骰与理论伤害级联，不写入任何 HP/Tag 变更且仍消耗本轮行动者名额",
+                "description": "仅 strike 生效；true 时只试算掷骰与理论伤害级联，不写入任何 HP/Tag 变更",
             },
             "override_hp_loss": {
                 "type": "integer",
                 "minimum": 0,
                 "description": "仅 strike 命中时生效；非负整数，覆盖实际净伤害用于代价转化",
+            },
+            "threat": {
+                "type": "string",
+                "description": "仅 suspend 生效，简短威胁描述，如‘利爪直取咽喉’",
             },
         },
         "required": ["action", "attacker_id", "target_id"],

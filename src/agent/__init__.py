@@ -54,15 +54,17 @@ from src.agent.opening import (
     run_opening_setup,
 )
 from src.agent.combat import (
-    PRESENT_COMBAT_NAME,
-    build_combat_runner,
-    build_combat_schemas,
-    current_actor,
+    BATTLE_TAG,
+    build_combat_runtime,
+    is_combat_active,
+    normalize_pending_attack,
     read_combat,
     save_combat,
     start_combat,
     end_combat,
-    run_combat_turn,
+    render_combat_order,
+    render_combat_intro,
+    render_combat_snapshot,
 )
 
 __all__ = [
@@ -104,13 +106,15 @@ __all__ = [
     "build_opening_runner",
     "run_opening_setup",
     "run_opening_narration",
-    "PRESENT_COMBAT_NAME",
-    "build_combat_runner",
-    "build_combat_schemas",
+    "BATTLE_TAG",
+    "build_combat_runtime",
+    "is_combat_active",
+    "normalize_pending_attack",
     "read_combat",
     "save_combat",
-    "current_actor",
     "start_combat",
     "end_combat",
-    "run_combat_turn",
+    "render_combat_order",
+    "render_combat_intro",
+    "render_combat_snapshot",
 ]

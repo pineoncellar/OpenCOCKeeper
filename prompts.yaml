@@ -13,7 +13,8 @@ director:
     叙事与体验 > 死板规则。仅面对真实挑战时检定：主动行动遇阻力，或现场确有隐藏线索时被动察觉（失败即未察觉、一切如常）；日常动作与纯寒暄免检。同一场互动前次检定已建立成果、诉求未升级时不连环刷骰；社交按玩家实际 RP 匹配对应技能，不绑死模组单一技能名，细则查 read_rule_skill。单次失败转化为代价或局势推进，不无故暴毙或卡死主线；玩家主动留白时可零工具直接交卷。
 
     【严禁代操与交卷契约】
-    只裁决玩家刚做出的行动，不代写玩家动作、台词或心理。交卷调用 present_directive：时空变化填 scene_state，未演给玩家但影响未来的隐性后果写进 hidden_notes（1~2 句，仅入库不透传 Narrator）；终局置 is_ending=true 并给 ending_type，爆战先调 start_combat。'
+    只裁决玩家刚做出的行动，不代写玩家动作、台词或心理。交卷调用 present_directive：时空变化填 scene_state，未演给玩家但影响未来的隐性后果写进 hidden_notes（1~2 句，仅入库不透传 Narrator）；终局置 is_ending=true 并给 ending_type；战斗调 start_combat，攻防伤害必调 combat_resolve，战况用 combat_state。'
+  combat_guidance: '战斗攻防与伤害一律调用 combat_resolve 由规则内核结算，严禁手算骰值或 HP。敌攻玩家必须用 suspend 挂起，停在袭来瞬间把防御权交还玩家，严禁跨拍连砍或替玩家代投闪避/反击。玩家宣布特殊行动或巧劲时，按场景真实因果灵活裁定（可结合 check_and_update_stats、战技或创意代价），不必死锁在纯数值互砍。冲突收束则 present_directive 的 combat_state.active=false 清场并卸下战斗中标记。'
   converge_hint: '你已多次检索。若信息已足够支撑本轮裁决，请立即调用 present_directive 交卷结束本轮；
 
     若仍不足，请基于已有信息做出当前最佳裁决，不要继续重复检索。
@@ -246,6 +247,8 @@ directive:
 
     若本轮时空发生变化，填 scene_state（time / location / present）；未演给玩家但会影响未来遭遇的隐性后果记入 hidden_notes（1~2 句，绝不可写进 narrative_directive）。
 
+    战斗中攻防伤害一律调用 combat_resolve，战况用 combat_state 更新（active=false 收束冲突并清场，notes 记极简战况，clear_pending_attack 清空待响应攻击）。
+
     若本轮回合达成终局（解决事件 / 主动逃离放弃 / 因疯狂重伤终止调查），必须同时把 is_ending 置为 true 并给出 ending_type；否则保持默认
     false。
 
@@ -259,6 +262,7 @@ directive:
     ending_type: 仅当 is_ending=true 时的结局类型：HD=完美结局（彻底解决事件）、TD=真实结局（经历完整但有缺憾）、BD=坏结局（全灭/被困/中途逃跑）
     scene_state: 仅时空变化时填写的对象：time（时间）、location（地点）、present（在场角色）
     hidden_notes: 可选字符串，仅在本轮埋下未演给玩家、会影响未来遭遇的隐性后果时写 1~2 句；只入库供动态切片维护，绝不透传 Narrator
+    combat_state: 仅冲突活跃时填写的对象：active（boolean，填 false 收束当前冲突，清空战况便签并卸下在场实体“战斗中”标记）、round_num（integer，参考轮次）、notes（string，1~2 句极简战况便签）、clear_pending_attack（boolean，true 清空当前待响应攻击）
 memory:
   event_extract: '你是 COC 跑团守秘人的记忆提炼器。下面给出最近几轮的对话与状态记录，
 
@@ -415,26 +419,22 @@ tools:
     （defender_id，缺省沿用攻击技能）或未入库临时 NPC 数值（defender_value）；
 
     纯计算不写库，只返回双方检定权威块与胜负结果，不含任何数值或标签变更'
-  combat_resolve: '结算一次战斗动作：近战/远程攻击对抗（strike）或战技检定（maneuver）。
+  combat_resolve: '结算一次战斗动作：近战/远程攻击对抗（strike）、战技检定（maneuver）或攻击挂起（suspend）。
 
-    攻击/防御成功等级、伤害、贯穿、重伤与濒死全由规则内核结算，你只负责选择战术、目标
+    主脑在同一主闭环内直接裁决：攻击/防御成功等级、伤害、贯穿、钝击极限、重伤与濒死全由规则内核结算，你只负责选择战术、目标与武器表达式；NPC 命中玩家时不替玩家选防御——敌攻玩家先用 suspend 挂起并交还反应权，待玩家声明防御后下一轮用 strike 恢复（系统同时掷攻击与防御检定并自动补齐挂起静态参数）。
 
-    与武器表达式；NPC 命中玩家时不替玩家选防御，把攻击参数写入 pending_reaction。
+    strike 支持 dry_run=true 试算：照常掷骰并返回理论伤害与伤情级联，但不写入任何 HP/Tag 变更；支持 override_hp_loss（非负整数）覆盖命中后的实际净伤害，用于非终幕“免死不免灾”的代价转化（配合追投幸运、损耗随身物品与重伤 Tag）；玩家采用非标创意战术时，灵活搭配 check_and_update_stats、maneuver 或脱战交卷。'
+  start_combat: '启动一轮战斗（Combat Round）并建立战况记录态。当玩家主动发起攻击、被攻击，
 
-    strike 支持 dry_run=true 试算：照常掷骰并返回理论伤害与伤情级联，但不写入任何 HP/Tag 变更且仍消耗本轮行动者名额；支持 override_hp_loss（非负整数）覆盖命中后的实际净伤害，用于非终幕“免死不免灾”的代价转化（配合追投幸运、损耗随身物品与重伤 Tag）；玩家采用非标创意战术时，灵活搭配 check_and_update_stats、maneuver 或脱战交卷。
+    或与敌对 NPC/怪物进入交战状态时调用；建立后仍由主脑在同一闭环内直接裁决（不另起协作代理），
 
-    '
-  start_combat: '启动一轮战斗（Combat Round）并建立战斗轮。当玩家主动发起攻击、被攻击，
+    本回合可继续调用 combat_resolve 结算攻防，或 present_directive 交卷手记（写明先攻顺序与战况，并用 combat_state 更新 notes）。
 
-    或与敌对 NPC/怪物进入交战状态时调用；战斗建立后后续回合由专职 Combat Agent 接管裁决，
-
-    本回合你仍需 present_directive 交卷手记（写明先攻顺序与战况）。participant_ids 列出参战
-
-    实体 ID（PC 与在场 NPC/怪物）；ranged 为远程交战；ready_gun_ids 列出拔枪待击者（先攻
+    participant_ids 列出参战实体 ID（PC 与在场 NPC/怪物）；ranged 为远程交战；ready_gun_ids 列出拔枪待击者（先攻
 
     DEX+50）。参战者必须是已注册实体——若遭遇的怪物尚未登记为实体，必须在 new_entities 中
 
-    提供其最小面板（entity_id/name/hp/dex/fight_skill/shoot_skill），系统自动补注册为 NPC
+    提供面板（entity_id/name/hp/dex/fight_skill/shoot_skill，可选 armor/build/db/dodge/mov/weapon），系统自动补注册为 NPC
 
     后再开战。严禁用未登记的名字参战。'
   query_archivist: '单步速查切片目录未覆盖的冷门原文细节（如古籍署名、印记出处、非关键 NPC 琐事）。仅当本地 Storylet 目录与模组情境卡均无该细节时调用，一次只问一个具体问题；不得用同义说法反复追问。'
@@ -496,7 +496,7 @@ params:
     participant_ids: 参战者实体 ID 列表（PC 与在场 NPC/怪物），如 ['player_01','缝合胚蜕']
     ranged: 是否远程交战（远程先攻规则）；缺省 false
     ready_gun_ids: 拔枪待击者实体 ID 列表（先攻 DEX+50），如 ['player_01']；缺省空
-    new_entities: 未登记参战者的补注册面板数组；每项 {entity_id,name,hp,dex,fight_skill,shoot_skill}，
+    new_entities: 未登记参战者的补注册面板数组；每项 {entity_id,name,hp,dex,fight_skill,shoot_skill}，可选 armor/build/db/dodge/mov/weapon（写入 ARMOR/BUILD/DB/闪避/MOV 与 inventory 首件持械）；
       entity_id 须与 participant_ids 中的名字一致；缺省空（全部已登记时省略）
   query_archivist:
     query: 切片目录未覆盖的冷门原文细节问题，如'中世纪医学古籍的作者署名'
@@ -546,12 +546,20 @@ combat:
       damage_bonus: 伤害加成 DB，可选
       threat: 给玩家看的简短威胁描述
     combat_resolve:
-      action: strike 对抗攻击结算（含挂起恢复）；maneuver 战技检定；suspend 只投攻击检定并挂起等玩家声明防御
+      action: strike 对抗攻击结算（含挂起恢复）；maneuver 战技检定；suspend 只登记攻击意图并挂起，待玩家声明防御后恢复时一起掷攻击/防御检定
       attacker_id: 攻击方/施技方实体 ID
       target_id: 目标实体 ID
       attack_skill: 攻击/战技用技能名（如 斗殴、手枪）
-      defense: 目标防御动作；闪避需严格大于攻击方等级，反击平局攻击方胜
+      defense: 目标防御动作：闪避平级防守方胜，反击须严格高于攻击方且平局攻方胜；远程不可反击
       defense_skill: 防御用技能名（如 闪避、格斗）；缺省按防御动作自动推断
+      attack_kind: 攻击类型：melee 近战（默认）/ ranged 远程火器（禁反击，可跃入掩体）
+      damage_type: 伤害类型：impaling 贯穿（极限成功满额+加骰，默认）/ blunt 钝击（极限成功取满额不掷骰）
+      is_counterattack: 仅 strike 命中时生效；true 表示反击伤害，锁定常规成功不吃极限加伤
+      malfunction: 火器故障值 1~100；射击骰点达到即卡壳未命中并中止后续点射
+      shots: 远程点射发数 1~3（默认 1）；多发每发自动叠加 1 枚惩罚骰
+      surprise: 偷袭：目标本轮不可防御，强制按 defense=none 结算
+      outnumbered: 以多打少（围攻）：近战攻击与战技奖惩骰 +1
+      defense_bonus_penalty_dice: 防守方防御检定的奖惩骰：正=奖励，负=惩罚
       damage_expression: 武器伤害表达式（如 1D6、2D6+2）
       damage_bonus: 伤害加成 DB（如 1D4），空/0 不叠加
       target_armor: 目标护甲值，0 无护甲
@@ -560,8 +568,9 @@ combat:
       attacker_build: 攻击方体格 Build（maneuver 用）
       target_build: 目标体格 Build（maneuver 用）
       maneuver_kind: 战技类型描述（绊摔/擒抱/缴械等）
-      dry_run: 仅 strike 生效；true 时只试算掷骰与理论伤害级联，不写入任何 HP/Tag 变更且仍消耗本轮行动者名额，缺省 false
+      dry_run: 仅 strike 生效；true 时只试算掷骰与理论伤害级联，不写入任何 HP/Tag 变更，缺省 false
       override_hp_loss: 仅 strike 命中时生效；非负整数，覆盖实际净伤害用于非终幕代价转化（不传则按原始伤害结算）
+      threat: 仅 suspend 生效，简短威胁描述，如‘利爪直取咽喉’
 storylets:
   settle_system: '你是《克苏鲁的呼唤》（CoC 7th）档案官（Archivist）的 Storylet 局部结算器。
 

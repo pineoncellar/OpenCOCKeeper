@@ -19,7 +19,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from src.core.log import get_logger
 from src.core.prompts import get_prompt
 from src.llm import LLMResult
-from src.storage.diff import apply_diffs_to_entity
+from src.storage.diff import apply_diffs_to_entity, empty_diff, record_tag_change
 from src.webui.trace_engine import (
     get_trace_bus,
     make_converge_event,
@@ -86,11 +86,19 @@ class ToolRunner:
         self.collected_diffs: List[dict] = []
         # 本轮已执行检定的程序权威结果（掷骰值/成功等级等），供 Narrator 演播
         self.collected_checks: List[dict] = []
-        # 本轮 start_combat 建立的战场切片（软状态），供 Director 生成战斗开场公告
+        # 本轮 start_combat 建立的战况记录态，供 Director 生成战斗开场公告与落库
         self.battlefield: Optional[dict] = None
         # 本轮挂起中的 NPC 攻击（combat_resolve suspend），供恢复轮沿用攻击参数
         self.pending_attack: Optional[dict] = None
-        # 战斗结算的行动者白名单（Combat Agent 用，防越权代打与一轮多动）
+        # 轮初从战况便签预置的待响应攻击（玩家本轮声明防御时复用）
+        self.initial_pending_attack: Optional[dict] = None
+        # 是否已消费挂起攻击（本轮完成恢复结算）
+        self.pending_attack_consumed: bool = False
+        # 本轮 start_combat 补注册的新实体 ID（随 context_data 落库供回档删除）
+        self.created_entity_ids: List[str] = []
+        # 本轮是否调用过 combat_resolve（供战斗演播判定）
+        self.combat_resolved: bool = False
+        # 战斗结算的行动者白名单（已退役，保留字段兼容旧引用）
         self.actor_pool: Optional[set] = None
         # 本轮主 Agent 实际翻开的有效 Storylet 卡片（按 ID 去重），供回合后局部结算
         self.opened_storylets: List[Dict[str, Any]] = []
@@ -118,6 +126,15 @@ class ToolRunner:
     def reset_pending_attack(self) -> None:
         """清空本轮记录的挂起攻击（新一轮决策前调用）。"""
         self.pending_attack = None
+
+    def reset_combat_state(self) -> None:
+        """一键重置本轮全部冲突记录（新回合决策前调用）。"""
+        self.battlefield = None
+        self.pending_attack = None
+        self.initial_pending_attack = None
+        self.pending_attack_consumed = False
+        self.created_entity_ids = []
+        self.combat_resolved = False
 
     def reset_opened_storylets(self) -> None:
         """清空本轮翻开的 Storylet 卡片记录（新一轮决策前调用）。"""
@@ -374,14 +391,28 @@ def _run_read_rule_skill(**kwargs: Any) -> dict:
     }
 
 
-def _run_start_combat(storage, runner, **kwargs: Any) -> dict:
-    """start_combat 工具实现：补注册未登记怪物 → 建立战斗轮 → 回填战场切片。
+_NEW_ENTITY_INT_FIELDS = (
+    ("fight_skill", "格斗"),
+    ("shoot_skill", "射击"),
+    ("dodge", "闪避"),
+    ("armor", "ARMOR"),
+    ("build", "BUILD"),
+    ("mov", "MOV"),
+)
+
+
+def _run_start_combat(storage, view, runner, **kwargs: Any) -> dict:
+    """start_combat 工具实现：补注册未登记怪物 → 构造战况记录态 → 回填切片与标记 diff。
 
     participant_ids 为参战实体 ID（须已注册）；new_entities 用于把未登记怪物补注册
-    为 NPC 实体（最小面板 DEX 先攻 + 格斗/射击平局比较）。建立成功后把战场切片记录
-    到 runner.battlefield，供 Director 生成战斗开场公告（先攻顺序）。
+    为 NPC 实体（可选 armor/build/db/dodge/mov/weapon 面板写入属性表与首件持械）。
+    战况记录态写入 runner.battlefield 由 Director 同事务落库，不在此绕过事务写 world_state。
     """
-    from src.agent.combat import render_combat_order, start_combat as _start
+    from src.agent.combat import (
+        BATTLE_TAG,
+        build_combat_runtime,
+        render_combat_order,
+    )
 
     world_id = kwargs.get("world_id")
     participant_ids = [
@@ -408,25 +439,47 @@ def _run_start_combat(storage, runner, **kwargs: Any) -> dict:
                 "error": f"参战者未注册且未提供面板: {eid}；请在 new_entities 中提供其 entity_id/name/hp/dex",
             }
         hp = int(spec.get("hp") or 1)
+        attrs: Dict[str, Any] = {"DEX": int(spec.get("dex") or 0)}
+        for field, key in _NEW_ENTITY_INT_FIELDS:
+            value = spec.get(field)
+            if value is None or value == "":
+                continue
+            try:
+                attrs[key] = int(value)
+            except (TypeError, ValueError):
+                pass
+        db_value = str(spec.get("db") or "").strip()
+        if db_value:
+            attrs["DB"] = db_value
+        weapon = str(spec.get("weapon") or "").strip()
         storage.create_entity(
             world_id, eid, "NPC", str(spec.get("name") or eid),
             hp=hp, hp_max=hp,
-            attributes_and_skills={
-                "DEX": int(spec.get("dex") or 0),
-                "格斗": int(spec.get("fight_skill") or 0),
-                "射击": int(spec.get("shoot_skill") or 0),
-            },
+            attributes_and_skills=attrs,
+            inventory=[{"name": weapon}] if weapon else None,
         )
+        existing.add(eid)
         registered.append(eid)
+        if eid not in runner.created_entity_ids:
+            runner.created_entity_ids.append(eid)
     ranged = bool(kwargs.get("ranged"))
     ready = [
         str(x).strip()
         for x in (kwargs.get("ready_gun_ids") or [])
         if str(x).strip()
     ]
-    cc = _start(storage, world_id, participant_ids, ranged=ranged, ready_gun_ids=ready)
-    # 状态：记录战场切片（软状态），供 Director 生成战斗开场公告
+    cc = build_combat_runtime(
+        view, world_id, participant_ids, ranged=ranged, ready_gun_ids=ready
+    )
+    # 状态：战况记录态由 Director 统一同事务落库，避免绕过事务写 world_state
     runner.battlefield = cc
+    diff = empty_diff()
+    for eid in participant_ids:
+        entity = view.get_entity(world_id, eid)
+        if entity is None:
+            continue
+        if BATTLE_TAG not in (entity.get("tags") or []):
+            record_tag_change(diff, eid, BATTLE_TAG, removed=False)
     return {
         "ok": True,
         "in_combat": True,
@@ -434,7 +487,8 @@ def _run_start_combat(storage, runner, **kwargs: Any) -> dict:
         "turn_order": cc.get("turn_order"),
         "registered_entities": registered,
         "order_summary": render_combat_order(storage, world_id, cc),
-        "note": "战斗轮已建立，后续回合由 Combat Agent 接管裁决。请 present_directive 交卷手记（写明先攻顺序与当前战况）。",
+        "state_diff": diff,
+        "note": "战斗轮已建立：本轮可继续调用 combat_resolve 结算攻防，或按战况裁决后 present_directive 交卷（写明先攻顺序与当前战况）。",
     }
 
 
@@ -586,6 +640,67 @@ def build_default_runner(
             "state_diff": result["state_diff"],
         }
 
+    pending_strike_keys = (
+        "attacker_id", "target_id", "attack_skill", "damage_expression",
+        "damage_bonus", "target_armor", "difficulty", "bonus_penalty_dice",
+        "attack_kind", "damage_type", "malfunction", "shots", "surprise",
+        "outnumbered",
+    )
+
+    def _run_combat_resolve(**kwargs: Any) -> dict:
+        """combat_resolve：挂起攻击参数自动补齐与消费，主检定/额外检定交 ToolRunner 收集。"""
+        from src.tools.combat_resolve import combat_resolve as _resolve
+
+        payload = dict(kwargs)
+        action = str(payload.get("action") or "").strip().lower()
+        used_pending = False
+        if action == "strike":
+            pending = runner.pending_attack
+            if pending is None and not runner.pending_attack_consumed:
+                pending = runner.initial_pending_attack
+            if pending:
+                attacker_ok = (
+                    not payload.get("attacker_id")
+                    or str(payload.get("attacker_id")) == str(pending.get("attacker_id"))
+                )
+                target_ok = (
+                    not payload.get("target_id")
+                    or str(payload.get("target_id")) == str(pending.get("target_id"))
+                )
+                if attacker_ok and target_ok:
+                    for key in pending_strike_keys:
+                        if payload.get(key) is None or payload.get(key) == "":
+                            if pending.get(key) is not None:
+                                payload[key] = pending.get(key)
+                    used_pending = True
+        result = _resolve(view, payload, rng=rng)
+        runner.combat_resolved = True
+        if action == "suspend" and isinstance(result.get("suspend"), dict):
+            runner.pending_attack = dict(result["suspend"])
+        if used_pending and result.get("ok"):
+            runner.pending_attack_consumed = True
+            runner.pending_attack = None
+        main_check = result.get("check")
+        extras = [
+            c for c in (result.get("extra_checks") or []) if c is not main_check
+        ]
+        return {
+            "ok": bool(result.get("ok")),
+            "summary": result.get("summary_for_agent", ""),
+            "check": main_check,
+            "extra_checks": extras,
+            "outcome": result.get("outcome"),
+            "damage": result.get("damage"),
+            "physical": result.get("physical"),
+            "build": result.get("build"),
+            "is_success": result.get("is_success"),
+            "suspend": result.get("suspend"),
+            "shot_results": result.get("shot_results"),
+            "dry_run": bool(result.get("dry_run", False)),
+            "state_diff": result.get("state_diff", {}),
+            "_runner_extra_checks": extras or None,
+        }
+
     runner.register("search_module", _run_search_tool)
     runner.register("query_memory", _run_query_memory)
     runner.register("check_and_update_stats", _run_stats)
@@ -598,7 +713,8 @@ def build_default_runner(
         "open_storylet", lambda **kw: _run_open_storylet(storage, runner, **kw)
     )
     runner.register("read_rule_skill", _run_read_rule_skill)
-    runner.register("start_combat", lambda **kw: _run_start_combat(storage, runner, **kw))
+    runner.register("start_combat", lambda **kw: _run_start_combat(storage, view, runner, **kw))
+    runner.register("combat_resolve", _run_combat_resolve)
     runner.register(
         "query_archivist",
         lambda **kw: _run_query_archivist(
