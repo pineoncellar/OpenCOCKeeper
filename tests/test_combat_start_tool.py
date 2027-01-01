@@ -207,7 +207,7 @@ async def test_start_combat_registers_extended_panel_and_battle_tag(storage, wor
         "participant_ids": ["player_01", monster_id],
         "new_entities": [{
             "entity_id": monster_id, "name": monster_id, "hp": 16, "dex": 45,
-            "fight_skill": 60, "dodge": 40, "armor": 3, "build": 2,
+            "fight_skill": 60, "dodge": 40, "con": 65, "armor": 3, "build": 2,
             "db": "1D4", "mov": 7, "weapon": "生锈铁钩",
         }],
     }
@@ -228,6 +228,7 @@ async def test_start_combat_registers_extended_panel_and_battle_tag(storage, wor
     attrs = monster["attributes_and_skills"]
     assert attrs["DEX"] == 45
     assert attrs["格斗"] == 60 and attrs["闪避"] == 40
+    assert attrs["CON"] == 65
     assert attrs["ARMOR"] == 3 and attrs["BUILD"] == 2 and attrs["MOV"] == 7
     assert attrs["DB"] == "1D4"
     assert monster["inventory"] == [{"name": "生锈铁钩"}]

@@ -1124,3 +1124,272 @@ async def test_pipeline_pending_status_line_never_enters_narrator_context(
     assert t2.directive.combat_status_line not in user2
     assert "当前等待：缝合胚蜕的攻击回合（再次扑咬）" in user2
 
+
+# ============================================
+# 12. 跨轮挂起自动回卷与 PC 回合保护
+# ============================================
+
+async def test_cross_round_suspend_clears_stale_acted_ids_and_preserves_pc_turn(
+    storage, world_id, fake_llm,
+):
+    """复现旧轮末挂起跨入新轮：清旧轮 acted_ids、补齐 attack_kind 并保住 PC 主动回合。"""
+    _seed_pc(storage, world_id, skills={"手枪": 60}, tags=[BATTLE_TAG])
+    _make_npc(
+        storage, world_id, "bruno", "布鲁诺", hp=14,
+        skills={"DEX": 70, "射击": 50}, tags=[BATTLE_TAG],
+    )
+    _make_npc(
+        storage, world_id, "karl", "卡尔", hp=12,
+        skills={"DEX": 40, "CON": 50}, tags=[BATTLE_TAG],
+    )
+    storage.set_combat_runtime(world_id, {
+        "in_combat": True,
+        "round_num": 1,
+        "turn_order": [
+            {"entity_id": "bruno", "dex": 70, "effective_dex": 70, "ready_gun": False},
+            {"entity_id": "player_01", "dex": 65, "effective_dex": 65, "ready_gun": False},
+            {"entity_id": "karl", "dex": 40, "effective_dex": 40, "ready_gun": False},
+        ],
+        "acted_ids": ["bruno"],
+        "current_actor": "player_01",
+        "pending_attack": None,
+    })
+
+    # 状态：手枪 52 命中，1D10 伤害 8 令卡尔 HP 4/12 重伤，CON 88 失败昏迷倒地
+    steps_turn3 = [
+        [
+            _call("c1", "combat_resolve", {
+                "action": "strike",
+                "attacker_id": "player_01", "target_id": "karl",
+                "attack_skill": "手枪", "attack_kind": "ranged",
+                "defense": "none", "damage_expression": "1D10",
+            }),
+            _call("c2", "combat_resolve", {
+                "action": "suspend",
+                "attacker_id": "bruno", "target_id": "player_01",
+                "attack_skill": "射击", "damage_expression": "1D10",
+                "threat": "布鲁诺再次扣动扳机",
+            }),
+        ],
+        [_present(
+            "### 规则裁决\n- 卡尔中弹昏迷倒地，布鲁诺再次举枪。",
+            combat_state={"round_num": 2, "notes": "卡尔倒地，第2轮布鲁诺开枪"},
+        )],
+    ]
+    await _run_turn(
+        storage, world_id, fake_llm, steps_turn3,
+        "我朝卡尔开枪后掩护自己", rng=SeqRng([5, 2, 8, 8, 8]),
+    )
+
+    karl = storage.get_entity(world_id, "karl")
+    assert karl["hp"] == 4
+    assert {"重伤", "倒地", "昏迷"} <= set(karl["tags"])
+    cc3 = storage.get_combat_runtime(world_id)
+    assert cc3["round_num"] == 2
+    assert cc3["acted_ids"] == []
+    assert cc3["current_actor"] == "bruno"
+    assert cc3["pending_attack"]["attacker_id"] == "bruno"
+    assert cc3["pending_attack"]["attack_kind"] == "ranged"
+    prompt3 = assemble(storage, world_id).prompt
+    assert "洪亭" in prompt3
+    assert "洪亭（已行动）" not in prompt3
+
+    # 状态：下一轮玩家跃入掩体闪避布鲁诺第 2 轮射击（闪避 12 成功、射击 82 失手）
+    steps_turn4 = [
+        [_call("c1", "combat_resolve", {
+            "action": "strike",
+            "attacker_id": "bruno", "target_id": "player_01",
+            "defense": "dodge",
+        })],
+        [_present("### 规则裁决\n- 玩家扑入掩体，子弹从头顶掠过。")],
+    ]
+    await _run_turn(
+        storage, world_id, fake_llm, steps_turn4,
+        "我跃入掩体躲避射击", rng=SeqRng([1, 2, 5, 2, 8]),
+    )
+    assert storage.get_entity(world_id, "player_01")["hp"] == 12
+    cc4 = storage.get_combat_runtime(world_id)
+    assert cc4["round_num"] == 2
+    assert cc4["acted_ids"] == ["bruno"]
+    assert cc4["current_actor"] == "player_01"
+    assert cc4["pending_attack"] is None
+
+
+async def test_cross_round_suspend_auto_rolls_over_without_explicit_round_num(
+    storage, world_id, fake_llm,
+):
+    """未显式传 round_num 时，整轮走完或旧轮已行动者再次挂起都自动回卷到下一轮。"""
+    _seed_pc(storage, world_id, tags=[BATTLE_TAG])
+    _make_npc(
+        storage, world_id, "bruno", "布鲁诺", hp=12,
+        skills={"DEX": 70, "射击": 50}, tags=[BATTLE_TAG],
+    )
+    storage.set_combat_runtime(world_id, {
+        "in_combat": True,
+        "round_num": 1,
+        "turn_order": [
+            {"entity_id": "bruno", "dex": 70, "effective_dex": 70, "ready_gun": False},
+            {"entity_id": "player_01", "dex": 65, "effective_dex": 65, "ready_gun": False},
+        ],
+        "acted_ids": ["bruno", "player_01"],
+        "current_actor": "bruno",
+        "pending_attack": None,
+    })
+
+    # 状态：全部可动者已动完，首位布鲁诺再次挂起射击且不显式给 round_num
+    steps = [
+        [_call("c1", "combat_resolve", {
+            "action": "suspend",
+            "attacker_id": "bruno", "target_id": "player_01",
+            "attack_skill": "射击", "damage_expression": "1D10",
+            "threat": "布鲁诺再次扣动扳机",
+        })],
+        [_present(
+            "### 规则裁决\n- 布鲁诺再度开枪。",
+            combat_state={"notes": "第2轮布鲁诺开枪"},
+        )],
+    ]
+    await _run_turn(
+        storage, world_id, fake_llm, steps,
+        "我盯着布鲁诺的枪口", rng=SeqRng([]),
+    )
+    cc = read_combat(storage, world_id)
+    assert cc["round_num"] == 2
+    assert cc["acted_ids"] == []
+    assert cc["current_actor"] == "bruno"
+
+    # 状态：旧轮仍有未失能未动者，但已行动过的挂起方再次挂起即自动回卷
+    from src.agent.combat import sync_round_progress
+
+    order = [
+        {"entity_id": "bruno", "dex": 70, "effective_dex": 70, "ready_gun": False},
+        {"entity_id": "player_01", "dex": 65, "effective_dex": 65, "ready_gun": False},
+        {"entity_id": "karl", "dex": 40, "effective_dex": 40, "ready_gun": False},
+    ]
+    entities = {
+        "bruno": {"id": "bruno", "hp": 12, "tags": [BATTLE_TAG]},
+        "player_01": {"id": "player_01", "hp": 12, "tags": [BATTLE_TAG]},
+        "karl": {"id": "karl", "hp": 12, "tags": [BATTLE_TAG]},
+    }
+    out = sync_round_progress(
+        {
+            "in_combat": True,
+            "round_num": 1,
+            "turn_order": order,
+            "acted_ids": ["bruno"],
+            "current_actor": "player_01",
+            "pending_attack": {
+                "attacker_id": "bruno", "target_id": "player_01",
+                "attack_skill": "射击", "damage_expression": "1D10",
+            },
+        },
+        entities,
+        round_advanced=False,
+    )
+    assert out["round_num"] == 2
+    assert out["acted_ids"] == []
+    assert out["current_actor"] == "bruno"
+
+
+async def test_cross_round_pc_special_action_preserves_new_round_npc_acted(
+    storage, world_id, fake_llm,
+):
+    """旧轮末 PC 走特殊行动触发回卷时，新轮 NPC 的已行动记录不被误清。"""
+    _seed_pc(storage, world_id, tags=[BATTLE_TAG])
+    _make_npc(
+        storage, world_id, "npc1", "敌手甲", hp=20,
+        skills={"DEX": 75}, tags=[BATTLE_TAG],
+    )
+    _make_npc(
+        storage, world_id, "npc2", "敌手乙", hp=20,
+        skills={"DEX": 70}, tags=[BATTLE_TAG],
+    )
+    storage.set_combat_runtime(world_id, {
+        "in_combat": True,
+        "round_num": 1,
+        "turn_order": [
+            {"entity_id": "npc1", "dex": 75, "effective_dex": 75, "ready_gun": False},
+            {"entity_id": "npc2", "dex": 70, "effective_dex": 70, "ready_gun": False},
+            {"entity_id": "player_01", "dex": 65, "effective_dex": 65, "ready_gun": False},
+        ],
+        "acted_ids": ["npc1", "npc2"],
+        "current_actor": "player_01",
+        "pending_attack": None,
+    })
+
+    # 状态：PC 特殊行动触发回卷后，npc1 的新轮出手记录须保留
+    steps = [
+        [_call("c1", "check_and_update_stats", {
+            "entity_id": "player_01", "skill_or_attribute": "敏捷",
+        })],
+        [_call("c2", "combat_resolve", {
+            "action": "strike",
+            "attacker_id": "npc1", "target_id": "npc2",
+            "attack_skill": "斗殴", "defense": "none",
+            "damage_expression": "1D6",
+        })],
+        [_call("c3", "combat_resolve", {
+            "action": "suspend",
+            "attacker_id": "npc2", "target_id": "player_01",
+            "attack_skill": "斗殴", "damage_expression": "1D6",
+            "threat": "敌手乙扑向调查员",
+        })],
+        [_present(
+            "### 规则裁决\n- 敌方攻势再起。",
+            combat_state={"notes": "第2轮敌手压上"},
+        )],
+    ]
+    await _run_turn(
+        storage, world_id, fake_llm, steps,
+        "我翻滚寻找掩体", rng=SeqRng([2, 0, 5, 5]),
+    )
+    cc = read_combat(storage, world_id)
+    assert cc["round_num"] == 2
+    assert cc["acted_ids"] == ["npc1"]
+    assert cc["current_actor"] == "npc2"
+
+
+async def test_start_combat_new_entity_con_triggers_major_wound_check(
+    storage, world_id, fake_llm,
+):
+    """start_combat 补注册实体的 con 面板参与重伤 CON 检定，失败落库昏迷标签。"""
+    _seed_pc(storage, world_id)
+    steps_open = [
+        [_call("c1", "start_combat", {
+            "participant_ids": ["player_01", "monster"],
+            "new_entities": [{
+                "entity_id": "monster", "name": "缝合胚蜕", "hp": 12,
+                "dex": 40, "fight_skill": 50, "con": 50,
+            }],
+        })],
+        [_present("### 规则裁决\n- 战斗爆发。")],
+    ]
+    await _run_turn(
+        storage, world_id, fake_llm, steps_open,
+        "我举剑迎向怪物", rng=SeqRng([]),
+    )
+    assert storage.get_entity(world_id, "monster")["attributes_and_skills"]["CON"] == 50
+
+    # 状态：格斗 52 命中，1D10 伤害 8 触发重伤；CON 88 失败落库昏迷
+    steps_strike = [
+        [_call("c1", "combat_resolve", {
+            "action": "strike",
+            "attacker_id": "player_01", "target_id": "monster",
+            "attack_skill": "格斗", "defense": "none",
+            "damage_expression": "1D10",
+        })],
+        [_present("### 规则裁决\n- 怪物被重创倒地。")],
+    ]
+    directive = await _run_turn(
+        storage, world_id, fake_llm, steps_strike,
+        "我挥剑重劈怪物", rng=SeqRng([5, 2, 8, 8, 8]),
+    )
+    con_checks = [
+        c for c in directive.checks if c.get("kind") == "con_check_major_wound"
+    ]
+    assert len(con_checks) == 1
+    assert con_checks[0]["is_success"] is False
+    monster = storage.get_entity(world_id, "monster")
+    assert monster["hp"] == 4
+    assert "昏迷" in monster["tags"]
+

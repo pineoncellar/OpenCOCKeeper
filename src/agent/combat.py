@@ -258,23 +258,51 @@ def sync_round_progress(
     pending = pending if isinstance(pending, dict) and pending else None
     suspended = str((pending or {}).get("attacker_id") or "").strip()
     acted = list(out["acted_ids"])
+    movable = [
+        eid for eid in order if not _incapacitated((entities or {}).get(eid))
+    ]
+    rolled_over = False
+
+    def _bump_round() -> None:
+        # 状态：Director 已显式升轮时不重复自增，防跳轮
+        if round_advanced:
+            return
+        try:
+            out["round_num"] = int(out.get("round_num") or 1) + 1
+        except (TypeError, ValueError):
+            out["round_num"] = 2
+
     for eid in _normalize_acted_ids(newly_acted):
         # 状态：挂起攻击的攻击者尚在等玩家应对，不记为已动完
-        if eid not in order or eid in acted or eid == suspended:
+        if eid not in order or eid == suspended:
             continue
-        acted.append(eid)
+        if eid not in acted:
+            acted.append(eid)
+            # 状态：每并入一名行动者即判满员，同回合跨轮挂起时旧轮进度即时清零
+            if movable and all(m in acted for m in movable):
+                acted = []
+                if not rolled_over:
+                    _bump_round()
+                    rolled_over = True
+    if not rolled_over:
+        if round_advanced:
+            # 状态：Director 已显式推到新轮，旧轮未满员也清空旧轮进度
+            acted = []
+            rolled_over = True
+        elif movable and all(m in acted for m in movable):
+            # 状态：无新行动者但失能变化使旧轮剩余可行动者全已动完
+            acted = []
+            _bump_round()
+            rolled_over = True
+        elif suspended and suspended in acted:
+            # 状态：挂起攻击方在旧轮已行动过却再次挂起，铁证已跨入新一轮
+            acted = []
+            _bump_round()
+            rolled_over = True
+    # 状态：兜底防线——挂起攻击方绝不留在已行动名单，防玩家回合被误吞
+    if suspended and suspended in acted:
+        acted = [eid for eid in acted if eid != suspended]
     out["acted_ids"] = acted
-    if pending is None:
-        movable = [
-            eid for eid in order if not _incapacitated((entities or {}).get(eid))
-        ]
-        if movable and all(eid in acted for eid in movable):
-            out["acted_ids"] = []
-            if not round_advanced:
-                try:
-                    out["round_num"] = int(out.get("round_num") or 1) + 1
-                except (TypeError, ValueError):
-                    out["round_num"] = 2
     if suspended:
         out["current_actor"] = suspended
     else:

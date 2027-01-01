@@ -236,18 +236,20 @@ class Director:
                     )
                     for entity in self._storage.get_entities(world_id)
                 }
-                newly_acted = list(runner.acted_in_turn)
-                if combat_state and combat_state.get("acted_ids"):
-                    newly_acted.extend(combat_state["acted_ids"])
+                newly_acted = []
                 prev_actor = str(prev_combat.get("current_actor") or "").strip()
-                # 状态：主动回合的 PC 非 combat_resolve 行动也计为已行动，反应轮不误吞玩家回合
+                # 状态：主动回合的 PC 非 combat_resolve 行动先于本轮后续敌方工具调用
                 if (
                     prev_combat.get("in_combat")
                     and not prev_combat.get("pending_attack")
                     and prev_actor
                     and (view_entities.get(prev_actor) or {}).get("type") == "PC"
+                    and prev_actor not in runner.acted_in_turn
                 ):
                     newly_acted.append(prev_actor)
+                newly_acted.extend(runner.acted_in_turn)
+                if combat_state and combat_state.get("acted_ids"):
+                    newly_acted.extend(combat_state["acted_ids"])
                 next_combat_runtime = sync_round_progress(
                     next_combat_runtime,
                     view_entities,

@@ -679,3 +679,45 @@ def test_suspend_preserves_new_params(storage, world_id):
     assert sus["malfunction"] == 90 and sus["shots"] == 2
     assert sus["surprise"] is True and sus["outnumbered"] is True
     assert r["state_diff"]["numeric_changes"] == {}
+
+
+def test_infer_attack_kind_ranged_when_omitted_and_respects_explicit_override(
+    storage, world_id,
+):
+    """省略 attack_kind 时按技能名自动推断远程，显式传值始终优先。"""
+    base = {
+        "world_id": "w", "action": "strike",
+        "attacker_id": "a", "target_id": "b",
+    }
+    for skill in ("射击", "射击(手枪)", "步枪", "投掷"):
+        assert parse_combat_resolve({**base, "attack_skill": skill}).attack_kind == "ranged"
+    assert parse_combat_resolve({**base, "attack_skill": "斗殴"}).attack_kind == "melee"
+    assert parse_combat_resolve({
+        **base, "attack_skill": "步枪", "attack_kind": "melee",
+    }).attack_kind == "melee"
+
+    _make(storage, world_id, "atk", etype="PC")
+    _make(storage, world_id, "tgt")
+    sus = combat_resolve(storage, {
+        "world_id": world_id, "action": "suspend",
+        "attacker_id": "atk", "target_id": "tgt",
+        "attack_skill": "射击", "damage_expression": "1D10",
+    }, rng=SeqRng([]))
+    assert sus["suspend"]["attack_kind"] == "ranged"
+
+    with pytest.raises(ValueError, match="远程攻击不可反击"):
+        combat_resolve(storage, {
+            "world_id": world_id, "action": "strike",
+            "attacker_id": "atk", "target_id": "tgt",
+            "attack_skill": "手枪", "defense": "counterattack",
+            "damage_expression": "1D6",
+        }, rng=SeqRng([]))
+
+    dive = combat_resolve(storage, {
+        "world_id": world_id, "action": "strike",
+        "attacker_id": "atk", "target_id": "tgt",
+        "attack_skill": "手枪", "defense": "dodge",
+        "damage_expression": "1D6",
+    }, rng=SeqRng([1, 2, 5, 2, 8]))
+    assert dive["outcome"]["dive_for_cover_succeeded"] is True
+    assert dive["outcome"]["attacker_hits"] is False

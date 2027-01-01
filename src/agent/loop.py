@@ -398,6 +398,7 @@ _NEW_ENTITY_INT_FIELDS = (
     ("fight_skill", "格斗"),
     ("shoot_skill", "射击"),
     ("dodge", "闪避"),
+    ("con", "CON"),
     ("armor", "ARMOR"),
     ("build", "BUILD"),
     ("mov", "MOV"),
@@ -408,7 +409,7 @@ def _run_start_combat(storage, view, runner, **kwargs: Any) -> dict:
     """start_combat 工具实现：补注册未登记怪物 → 构造战况记录态 → 回填切片与标记 diff。
 
     participant_ids 为参战实体 ID（须已注册）；new_entities 用于把未登记怪物补注册
-    为 NPC 实体（可选 armor/build/db/dodge/mov/weapon 面板写入属性表与首件持械）。
+    为 NPC 实体（可选 con/armor/build/db/dodge/mov/weapon 面板写入属性表与首件持械）。
     战况记录态写入 runner.battlefield 由 Director 同事务落库，不在此绕过事务写 world_state。
     """
     from src.agent.combat import (

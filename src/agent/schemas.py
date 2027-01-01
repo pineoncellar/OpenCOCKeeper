@@ -207,6 +207,7 @@ def _start_combat_schema() -> Dict[str, Any]:
                         "build": {"type": "integer"},
                         "db": {"type": "string"},
                         "dodge": {"type": "integer"},
+                        "con": {"type": "integer"},
                         "mov": {"type": "integer"},
                         "weapon": {"type": "string"},
                     },

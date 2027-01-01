@@ -46,6 +46,13 @@ _DEFENSE_SKILL_DEFAULT = {
 _DEFENSE_VALUES = frozenset({DEFENSE_NONE, DEFENSE_DODGE, DEFENSE_COUNTERATTACK})
 _ACTIONS = frozenset({"strike", "maneuver", "suspend"})
 
+# 远程技能关键词：attack_kind 缺省时按技能名自动推断远程
+_RANGED_SKILL_TOKENS = (
+    "射击", "火器", "手枪", "步枪", "霰弹枪", "冲锋枪", "机枪", "重武器",
+    "弓", "弩", "投掷", "firearm", "handgun", "rifle", "shotgun", "smg",
+    "bow", "throw",
+)
+
 
 @dataclass
 class CombatResolveInput:
@@ -133,6 +140,19 @@ def _parse_malfunction(value: Any) -> Optional[int]:
     return int(value)
 
 
+def _infer_attack_kind(raw_kind: Any, attack_skill: Optional[str]) -> str:
+    """归一化攻击类型：显式传值优先校验，缺省按攻击技能名推断远程/近战。"""
+    kind = str(raw_kind or "").strip().lower()
+    if kind:
+        if kind not in ATTACK_KINDS:
+            raise ValueError(f"非法 attack_kind: {kind}，可选 {sorted(ATTACK_KINDS)}")
+        return kind
+    skill = str(attack_skill or "").strip().lower()
+    if skill and any(token in skill for token in _RANGED_SKILL_TOKENS):
+        return ATTACK_RANGED
+    return ATTACK_MELEE
+
+
 def parse_combat_resolve(raw: dict) -> CombatResolveInput:
     """校验并归一化战斗结算输入；必填缺失 / 非法枚举抛 ValueError。
 
@@ -149,9 +169,8 @@ def parse_combat_resolve(raw: dict) -> CombatResolveInput:
     defense = str(raw.get("defense") or DEFENSE_NONE).strip().lower()
     if defense not in _DEFENSE_VALUES:
         raise ValueError(f"非法 defense: {defense}，可选 {sorted(_DEFENSE_VALUES)}")
-    attack_kind = str(raw.get("attack_kind") or ATTACK_MELEE).strip().lower()
-    if attack_kind not in ATTACK_KINDS:
-        raise ValueError(f"非法 attack_kind: {attack_kind}，可选 {sorted(ATTACK_KINDS)}")
+    attack_skill = str(raw.get("attack_skill") or "").strip() or None
+    attack_kind = _infer_attack_kind(raw.get("attack_kind"), attack_skill)
     damage_type = str(raw.get("damage_type") or DAMAGE_IMPALING).strip().lower()
     if damage_type not in DAMAGE_TYPES:
         raise ValueError(
@@ -167,7 +186,7 @@ def parse_combat_resolve(raw: dict) -> CombatResolveInput:
         action=action,
         attacker_id=attacker_id,
         target_id=target_id,
-        attack_skill=(raw.get("attack_skill") or "").strip() or None,
+        attack_skill=attack_skill,
         defense=defense,
         defense_skill=(raw.get("defense_skill") or "").strip() or None,
         damage_expression=(raw.get("damage_expression") or "").strip() or None,
@@ -909,7 +928,7 @@ def build_combat_resolve_schema() -> Dict[str, Any]:
             "attack_kind": {
                 "type": "string",
                 "enum": ["melee", "ranged"],
-                "description": "攻击类型：melee 近战（默认）/ ranged 远程火器（禁反击，可跃入掩体）",
+                "description": "攻击类型：melee 近战 / ranged 远程火器；缺省按技能名自动推断（射击/火器类为 ranged，其余为 melee），远程禁反击可跃入掩体",
             },
             "damage_type": {
                 "type": "string",

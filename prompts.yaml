@@ -437,7 +437,7 @@ tools:
 
     DEX+50）。参战者必须是已注册实体——若遭遇的怪物尚未登记为实体，必须在 new_entities 中
 
-    提供面板（entity_id/name/hp/dex/fight_skill/shoot_skill，可选 armor/build/db/dodge/mov/weapon），系统自动补注册为 NPC
+    提供面板（entity_id/name/hp/dex/fight_skill/shoot_skill，可选 con/armor/build/db/dodge/mov/weapon），系统自动补注册为 NPC
 
     后再开战。严禁用未登记的名字参战。'
   query_archivist: '单步速查切片目录未覆盖的冷门原文细节（如古籍署名、印记出处、非关键 NPC 琐事）。仅当本地 Storylet 目录与模组情境卡均无该细节时调用，一次只问一个具体问题；不得用同义说法反复追问。'
@@ -499,7 +499,7 @@ params:
     participant_ids: 参战者实体 ID 列表（PC 与在场 NPC/怪物），如 ['player_01','缝合胚蜕']
     ranged: 是否远程交战（远程先攻规则）；缺省 false
     ready_gun_ids: 拔枪待击者实体 ID 列表（先攻 DEX+50），如 ['player_01']；缺省空
-    new_entities: 未登记参战者的补注册面板数组；每项 {entity_id,name,hp,dex,fight_skill,shoot_skill}，可选 armor/build/db/dodge/mov/weapon（写入 ARMOR/BUILD/DB/闪避/MOV 与 inventory 首件持械）；
+    new_entities: 未登记参战者的补注册面板数组；每项 {entity_id,name,hp,dex,fight_skill,shoot_skill}，可选 con/armor/build/db/dodge/mov/weapon（写入 CON/ARMOR/BUILD/DB/闪避/MOV 与 inventory 首件持械）；
       entity_id 须与 participant_ids 中的名字一致；缺省空（全部已登记时省略）
   query_archivist:
     query: 切片目录未覆盖的冷门原文细节问题，如'中世纪医学古籍的作者署名'
@@ -556,7 +556,7 @@ combat:
       attack_skill: 攻击/战技用技能名（如 斗殴、手枪）
       defense: 目标防御动作：闪避平级防守方胜，反击须严格高于攻击方且平局攻方胜；远程不可反击
       defense_skill: 防御用技能名（如 闪避、格斗）；缺省按防御动作自动推断
-      attack_kind: 攻击类型：melee 近战（默认）/ ranged 远程火器（禁反击，可跃入掩体）
+      attack_kind: 攻击类型：melee 近战 / ranged 远程火器；缺省按技能名自动推断（射击/火器类为 ranged，其余为 melee），远程禁反击可跃入掩体
       damage_type: 伤害类型：impaling 贯穿（极限成功满额+加骰，默认）/ blunt 钝击（极限成功取满额不掷骰）
       is_counterattack: 仅 strike 命中时生效；true 表示反击伤害，锁定常规成功不吃极限加伤
       malfunction: 火器故障值 1~100；射击骰点达到即卡壳未命中并中止后续点射
