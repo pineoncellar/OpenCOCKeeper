@@ -937,3 +937,40 @@ async def test_web_continue_ending_emits_reply_to_and_session_info(
     assert narrative_frames and narrative_frames[-1].get("reply_to") == "continue_turn"
     session_frames = [f for f in ws.frames if f.get("type") == "session_info"]
     assert session_frames and session_frames[-1]["data"]["world_id"] is None
+
+
+async def test_web_scene_state_pushed_in_session_and_state_diff(
+    storage, world_id, fake_llm
+):
+    """world_status 与 state_diff 帧均推送最新 scene_state，供顶部场景条直接同步。"""
+    _seed_opening_turn(storage, world_id)
+    storage.set_scene_state(
+        world_id,
+        {"location": "霍克磨坊·北侧通道", "time": "22:00", "present": "鲍勃"},
+    )
+    ws = _CollectingWS()
+    adapter = WebAdapter(storage=storage, llm=fake_llm.call, ws=ws)
+    adapter._world_id = world_id
+    assert adapter.world_status()["scene_state"]["location"] == "霍克磨坊·北侧通道"
+
+    def step(messages):
+        return {"text": None, "tool_calls": [
+            {"id": "c1", "name": "present_directive",
+             "arguments": {
+                 "narrative_directive": "### 规则裁决\n- 二人步入中央大厅。",
+                 "scene_state": {
+                     "location": "霍克磨坊·中央大厅", "time": "22:01",
+                     "present": "鲍勃、卡尔",
+                 },
+             }}]}
+
+    fake_llm.set_response("smart", step)
+    out = await adapter.handle_inbound(
+        {"type": "player_input", "text": "我推门走进中央大厅"}
+    )
+    assert out is not None and out.type == MessageType.NARRATIVE
+    state_diffs = [f for f in ws.frames if f.get("type") == "state_diff"]
+    assert state_diffs
+    latest = state_diffs[-1]["scene_state"]
+    assert latest["location"] == "霍克磨坊·中央大厅"
+    assert latest["time"] == "22:01"

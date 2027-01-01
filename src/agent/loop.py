@@ -672,7 +672,15 @@ def build_default_runner(
                     or str(payload.get("target_id")) == str(pending.get("target_id"))
                 )
                 if attacker_ok and target_ok:
+                    # 状态：调用方显式改写了不同于挂起原值的伤害公式时，不再叠回旧 damage_bonus
+                    raw_expr = str(payload.get("damage_expression") or "").strip()
+                    pending_expr = str(pending.get("damage_expression") or "").strip()
+                    expr_overridden = (
+                        bool(raw_expr) and raw_expr.upper() != pending_expr.upper()
+                    )
                     for key in pending_strike_keys:
+                        if key == "damage_bonus" and expr_overridden:
+                            continue
                         if payload.get(key) is None or payload.get(key) == "":
                             if pending.get(key) is not None:
                                 payload[key] = pending.get(key)

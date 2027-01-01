@@ -222,6 +222,7 @@ class WebAdapter(AbstractAdapter):
         checks = ctx.get("checks") or []
         # 状态：取变更后实体快照（PC/NPC 物理状态，供角色面板刷新）
         entities = self.storage.get_entities(world_id, entity_type="PC")
+        scene_state = self.storage.get_scene_state(world_id) or {}
         frame = build_state_diff_frame(
             world_id=world_id,
             turn_num=turn_num,
@@ -229,6 +230,7 @@ class WebAdapter(AbstractAdapter):
             narration=narration,
             checks=checks,
             entities=[_entity_brief(e) for e in entities],
+            scene_state=scene_state,
         )
         await self._ws.send_json(frame)
 
@@ -247,6 +249,7 @@ class WebAdapter(AbstractAdapter):
             "status": world.get("status", "ACTIVE"),
             "module_name": world.get("module_name"),
             "entities": [_entity_brief(e) for e in entities],
+            "scene_state": self.storage.get_scene_state(self._world_id) or {},
         }
 
     async def _send_system(self, text: str, *, level: str = "info") -> None:

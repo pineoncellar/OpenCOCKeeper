@@ -1441,3 +1441,69 @@ async def test_suspend_preserves_defense_bonus_penalty_dice_on_melee_recovery(
     assert def_block["bonus_penalty_dice"] == 1
     assert def_block["roll_value"] == 12
 
+
+async def test_pending_strike_override_damage_expression_does_not_double_add_db(
+    storage, world_id, fake_llm,
+):
+    """恢复轮改写伤害公式时不叠回旧 damage_bonus；原样复述时照常继承成对生效。"""
+    # 状态：最大 HP 16 使 7 点伤害不达重伤阈值，避免 CON 检定额外消耗骰序
+    _seed_pc(storage, world_id, hp=12, hp_max=16)
+
+    # 状态：场景 A——第 1 轮挂起 1D8+1D4，第 2 轮改写为 1D8+1D4 且不传 damage_bonus
+    steps_open = [
+        [_call("c1", "start_combat", {
+            "participant_ids": ["player_01", "monster"],
+            "new_entities": [dict(_MONSTER_SPEC)],
+        })],
+        [_call("c2", "combat_resolve", {
+            "action": "suspend",
+            "attacker_id": "monster", "target_id": "player_01",
+            "attack_skill": "斗殴", "damage_expression": "1D8",
+            "damage_bonus": "1D4",
+            "threat": "利爪撕咬",
+        })],
+        [_present("### 规则裁决\n- 怪物扑击，攻击挂起等待防御。")],
+    ]
+    await _run_turn(
+        storage, world_id, fake_llm, steps_open,
+        "我举剑迎向怪物", rng=SeqRng([]),
+    )
+    assert read_combat(storage, world_id)["pending_attack"]["damage_bonus"] == "1D4"
+
+    steps_override = [
+        [_call("c1", "combat_resolve", {
+            "action": "strike",
+            "attacker_id": "monster", "target_id": "player_01",
+            "defense": "none",
+            "damage_expression": "1D8+1D4",
+        })],
+        [_present("### 规则裁决\n- 怪物利爪撕裂调查员。")],
+    ]
+    await _run_turn(
+        storage, world_id, fake_llm, steps_override,
+        "我咬牙硬吃利爪", rng=SeqRng([3, 2, 5, 2]),
+    )
+    # 状态：仅 1D8+1D4 = 5 + 2 = 7，不重复叠加挂起的旧 damage_bonus
+    assert storage.get_entity(world_id, "player_01")["hp"] == 5
+
+    # 状态：场景 B——单轮回档回第 1 轮挂起态，原样复述 damage_expression 继承旧 damage_bonus
+    storage.undo_turn(world_id, 2)
+    assert storage.get_entity(world_id, "player_01")["hp"] == 12
+    assert read_combat(storage, world_id)["pending_attack"]["damage_bonus"] == "1D4"
+
+    steps_inherit = [
+        [_call("c1", "combat_resolve", {
+            "action": "strike",
+            "attacker_id": "monster", "target_id": "player_01",
+            "defense": "none",
+            "damage_expression": "1D8",
+        })],
+        [_present("### 规则裁决\n- 怪物利爪撕裂调查员。")],
+    ]
+    await _run_turn(
+        storage, world_id, fake_llm, steps_inherit,
+        "我咬牙硬吃利爪", rng=SeqRng([3, 2, 5, 2]),
+    )
+    # 状态：1D8 骰 5 + 继承 1D4 骰 2 = 7
+    assert storage.get_entity(world_id, "player_01")["hp"] == 5
+

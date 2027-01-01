@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 # 出站帧类型：叙事 / 系统消息 / 会话状态 / 状态增量推送
 OUT_NARRATIVE = "narrative"
@@ -53,6 +53,7 @@ def build_session_frame(data: Dict[str, Any], *, session_id: str = "") -> Dict[s
 def build_state_diff_frame(
     *, world_id: str, turn_num: int, state_diff: Dict[str, Any],
     narration: str = "", checks: list = None, entities: list = None,
+    scene_state: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """构造状态增量出站帧：每轮落库后推送，供前端实时刷新角色面板。
 
@@ -67,4 +68,5 @@ def build_state_diff_frame(
         "narration": narration,
         "checks": checks or [],
         "entities": entities or [],
+        "scene_state": scene_state or {},
     }

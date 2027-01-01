@@ -184,6 +184,9 @@ class GameClient {
         if (Array.isArray(frame.checks) && frame.checks.length > 0) {
             frame.checks.forEach(c => this._appendCheck(c));
         }
+        if (frame.scene_state) {
+            this._renderSceneBanner(frame.scene_state, frame.world_id || this.worldId);
+        }
     }
 
     _loadSession(data) {
@@ -193,8 +196,11 @@ class GameClient {
         if (!data.world_id) {
             this._bannerWorldId = null;
             this.bannerEl.innerHTML = '<span class="game-banner-placeholder">尚未开始跑团</span>';
-        } else if (this._bannerWorldId !== data.world_id) {
-            this.bannerEl.innerHTML = `<span class="game-banner-module">${this._esc(data.module_name || data.world_id)}</span>`;
+        } else {
+            const rendered = this._renderSceneBanner(data.scene_state, data.world_id);
+            if (!rendered && this._bannerWorldId !== data.world_id) {
+                this.bannerEl.innerHTML = `<span class="game-banner-module">${this._esc(data.module_name || data.world_id)}</span>`;
+            }
         }
         this._renderPanel();
         if (this.onSessionChange) this.onSessionChange(data);
@@ -265,6 +271,18 @@ class GameClient {
             this._bannerWorldId = worldId || this.worldId;
             this.bannerEl.innerHTML = `<span class="game-banner-scene">${this._esc(m[1])}</span>`;
         }
+    }
+
+    _renderSceneBanner(sceneState, worldId) {
+        // 状态：顶部场景条直接同步权威 scene_state（地点 - 时间），缺省返回 false 交兜底
+        if (!sceneState || typeof sceneState !== 'object') return false;
+        const parts = [sceneState.location, sceneState.time]
+            .map(v => (v === null || v === undefined ? '' : String(v).trim()))
+            .filter(v => v.length > 0);
+        if (parts.length === 0) return false;
+        this._bannerWorldId = worldId || this.worldId;
+        this.bannerEl.innerHTML = `<span class="game-banner-scene">${this._esc(parts.join(' - '))}</span>`;
+        return true;
     }
 
     _scrollBottom() {
