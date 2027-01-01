@@ -1194,18 +1194,18 @@ async def test_cross_round_suspend_clears_stale_acted_ids_and_preserves_pc_turn(
     assert "洪亭" in prompt3
     assert "洪亭（已行动）" not in prompt3
 
-    # 状态：下一轮玩家跃入掩体闪避布鲁诺第 2 轮射击（闪避 12 成功、射击 82 失手）
+    # 状态：远程新口径下不改闪避，直接 defense=none 结算第 2 轮射击：82 > 50 失手
     steps_turn4 = [
         [_call("c1", "combat_resolve", {
             "action": "strike",
             "attacker_id": "bruno", "target_id": "player_01",
-            "defense": "dodge",
+            "defense": "none",
         })],
-        [_present("### 规则裁决\n- 玩家扑入掩体，子弹从头顶掠过。")],
+        [_present("### 规则裁决\n- 玩家压低身形，子弹从头顶掠过。")],
     ]
     await _run_turn(
         storage, world_id, fake_llm, steps_turn4,
-        "我跃入掩体躲避射击", rng=SeqRng([1, 2, 5, 2, 8]),
+        "我压低身形躲避射击", rng=SeqRng([8, 2]),
     )
     assert storage.get_entity(world_id, "player_01")["hp"] == 12
     cc4 = storage.get_combat_runtime(world_id)
@@ -1392,4 +1392,52 @@ async def test_start_combat_new_entity_con_triggers_major_wound_check(
     monster = storage.get_entity(world_id, "monster")
     assert monster["hp"] == 4
     assert "昏迷" in monster["tags"]
+
+
+async def test_suspend_preserves_defense_bonus_penalty_dice_on_melee_recovery(
+    storage, world_id, fake_llm,
+):
+    """挂起登记时记下的防御奖惩骰，恢复轮不重传也须原样透传参与防守检定。"""
+    _seed_pc(storage, world_id)
+    monster = dict(_MONSTER_SPEC)
+    monster["fight_skill"] = 70
+    steps_open = [
+        [_call("c1", "start_combat", {
+            "participant_ids": ["player_01", monster["entity_id"]],
+            "new_entities": [monster],
+        })],
+        [_call("c2", "combat_resolve", {
+            "action": "suspend",
+            "attacker_id": monster["entity_id"], "target_id": "player_01",
+            "attack_skill": "斗殴", "damage_expression": "1D6",
+            "defense_bonus_penalty_dice": 1,
+            "threat": "铁管横扫",
+        })],
+        [_present("### 规则裁决\n- 怪物抡起铁管横扫而来。")],
+    ]
+    await _run_turn(
+        storage, world_id, fake_llm, steps_open,
+        "我举剑迎向怪物", rng=SeqRng([]),
+    )
+    pending = read_combat(storage, world_id)["pending_attack"]
+    assert pending["defense_bonus_penalty_dice"] == 1
+
+    # 状态：恢复轮只声明 defense=dodge，挂起的 +1 奖励骰仍生效：怪物 35 HARD、闪避 82/12 取小 12 EXTREME 闪开
+    steps_recover = [
+        [_call("c1", "combat_resolve", {
+            "action": "strike",
+            "attacker_id": "monster", "target_id": "player_01",
+            "defense": "dodge",
+        })],
+        [_present("### 规则裁决\n- 玩家侧身闪过铁管横扫。")],
+    ]
+    directive = await _run_turn(
+        storage, world_id, fake_llm, steps_recover,
+        "我侧身闪避铁管",
+        rng=SeqRng([3, 5, 8, 2, 1]),
+    )
+    assert storage.get_entity(world_id, "player_01")["hp"] == 12
+    def_block = [c for c in directive.checks if c["entity_id"] == "player_01"][0]
+    assert def_block["bonus_penalty_dice"] == 1
+    assert def_block["roll_value"] == 12
 

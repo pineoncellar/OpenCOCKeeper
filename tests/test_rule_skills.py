@@ -44,6 +44,9 @@ def test_skill_cards_align_confirmed_combat_and_sanity_rules():
     assert "攻击方成功等级必须严格高于防御方才能命中" in combat
     assert "等级相同时防御方闪避成功" in combat
     assert "combat_resolve" in combat
+    assert "无法闪避" in combat
+    assert "主动行动" in combat
+    assert "放弃下一次攻击" not in combat
 
     sanity = skill_loader.read_rule_skill("sanity_madness")["content"]
     assert "总结发作" in sanity and "遍体鳞伤" in sanity

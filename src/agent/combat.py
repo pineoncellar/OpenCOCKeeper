@@ -44,6 +44,7 @@ _PENDING_OPTIONAL_KEYS = (
     "shots",
     "surprise",
     "outnumbered",
+    "defense_bonus_penalty_dice",
     "threat",
 )
 _PENDING_REQUIRED_KEYS = (
@@ -75,7 +76,10 @@ def normalize_pending_attack(raw: Any) -> Optional[dict]:
         "threat": str(raw.get("threat") or "").strip(),
     }
     # 状态：数值/枚举/布尔可选字段只在调用方确有提供时透传，缺省交由 combat_resolve 默认值
-    int_fields = ("target_armor", "bonus_penalty_dice", "malfunction", "shots")
+    int_fields = (
+        "target_armor", "bonus_penalty_dice", "malfunction", "shots",
+        "defense_bonus_penalty_dice",
+    )
     bool_fields = ("surprise", "outnumbered")
     text_fields = ("difficulty", "attack_kind", "damage_type")
     for key in int_fields:

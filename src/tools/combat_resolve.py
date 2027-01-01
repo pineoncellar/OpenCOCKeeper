@@ -494,31 +494,17 @@ def _resolve_melee_strike(
 def _resolve_ranged_strike(
     p: CombatResolveInput, rng, attacker: dict, target: dict
 ) -> dict:
-    """远程 strike：禁反击、跃入掩体惩罚骰、多发点射与卡壳中止，逐发顺序级联扣血。"""
-    if not p.surprise and p.defense == DEFENSE_COUNTERATTACK:
-        raise ValueError("远程攻击不可反击，只能选择 none 或 dodge（跃入掩体）")
+    """远程 strike：不可闪避或反击、掩体惩罚骰、多发点射与卡壳中止，逐发顺序级联扣血。"""
+    if not p.surprise and p.defense != DEFENSE_NONE:
+        raise ValueError(
+            "远程攻击（枪械/投掷）无法闪避或反击，请使用 defense=none 直接结算；"
+            "目标已在掩体后可给攻击方传 bonus_penalty_dice=-1，寻找掩体属于自己回合的主动行动"
+        )
     difficulty = parse_difficulty(p.difficulty)
     is_dry = bool(p.dry_run)
     dry_prefix = "[试算未落账] " if is_dry else ""
     effective_bpd = p.bonus_penalty_dice
     extra_checks: List[dict] = []
-    def_block: Optional[dict] = None
-    def_result = None
-    dive_ok = False
-    # 状态：跃入掩体——防守方先掷闪避，成功则给本次射击附加 1 枚惩罚骰
-    if not p.surprise and p.defense == DEFENSE_DODGE:
-        defense_name = (
-            p.defense_skill
-            or _DEFENSE_SKILL_DEFAULT.get(DEFENSE_DODGE)
-            or "闪避"
-        )
-        def_result, def_block = _roll_defense(
-            target, p.target_id, defense_name, p, rng
-        )
-        extra_checks.append(def_block)
-        dive_ok = def_result.is_success
-        if dive_ok:
-            effective_bpd -= 1
 
     diff = empty_diff()
     hp_cur = int(target["hp"] or 0)
@@ -535,9 +521,6 @@ def _resolve_ranged_strike(
     malfunctioned_any = False
     jammed_shot: Optional[int] = None
 
-    if dive_ok:
-        parts.append("防守方跃入掩体（须放弃下次攻击）")
-
     for idx in range(1, p.shots + 1):
         # 状态：多发点射每发自动叠加 1 枚惩罚骰
         shot_bpd = effective_bpd - 1 if p.shots >= 2 else effective_bpd
@@ -551,19 +534,16 @@ def _resolve_ranged_strike(
         shot_outcome: Dict[str, Any] = {
             "attack_kind": ATTACK_RANGED,
             "attacker_level": atk_result.success_level.value,
-            "defender_level": def_result.success_level.value if def_result else "none",
-            "defense": DEFENSE_NONE if p.surprise else p.defense,
+            "defender_level": "none",
+            "defense": DEFENSE_NONE,
             "attacker_hits": False,
-            "defender_evades": dive_ok,
+            "defender_evades": False,
             "counter_hits": False,
             "attacker_failed": atk_result.success_level in (
                 SuccessLevel.FAILURE, SuccessLevel.FUMBLE
             ),
             "attacker_fumbled": atk_result.success_level is SuccessLevel.FUMBLE,
-            "defender_fumbled": bool(
-                def_result and def_result.success_level is SuccessLevel.FUMBLE
-            ),
-            "dive_for_cover_succeeded": dive_ok,
+            "defender_fumbled": False,
             "malfunctioned": False,
             "surprise": bool(p.surprise),
         }
@@ -658,12 +638,6 @@ def _resolve_ranged_strike(
                 parts.append("武器卡壳，未命中")
             else:
                 parts.append(f"未命中 {target['name']}")
-            if def_block:
-                parts.append(
-                    f"{target['name']}的{def_block.get('skill_or_attribute')}检定 "
-                    f"{def_block.get('roll_value')}/{def_block.get('threshold')} "
-                    f"{def_block.get('success_level_label')}"
-                )
         result = {
             "ok": True,
             "check": atk_blocks[0],
@@ -715,11 +689,10 @@ def _resolve_ranged_strike(
             "shots": p.shots,
             "hits": hit_count,
             "attacker_hits": hit_count > 0,
-            "defender_evades": dive_ok,
+            "defender_evades": False,
             "counter_hits": False,
             "malfunctioned": malfunctioned_any,
             "jammed_shot": jammed_shot,
-            "dive_for_cover_succeeded": dive_ok,
             "surprise": bool(p.surprise),
         }
         result = {
@@ -873,6 +846,7 @@ def _resolve_suspend(storage, p: CombatResolveInput, rng) -> dict:
             "shots": p.shots,
             "surprise": p.surprise,
             "outnumbered": p.outnumbered,
+            "defense_bonus_penalty_dice": p.defense_bonus_penalty_dice,
             "threat": p.threat,
         },
         "state_diff": empty_diff(),
@@ -915,7 +889,7 @@ def build_combat_resolve_schema() -> Dict[str, Any]:
             "action": {
                 "type": "string",
                 "enum": ["strike", "maneuver", "suspend"],
-                "description": "strike 对抗攻击结算（双方一起掷骰）；maneuver 战技检定；suspend 挂起 NPC 攻击等玩家先声明防御（suspend 必须同时提供 attack_skill 与 damage_expression，及可选 threat）",
+                "description": "strike 对抗攻击结算（近战双方一起掷骰，远程直接结算）；maneuver 战技检定；suspend 挂起 NPC 近战攻击等玩家先声明闪避/反击（须同传 attack_skill 与 damage_expression，及可选 threat）；远程攻击（枪械/投掷）不可闪避或反击，直接 strike(defense=none) 结算",
             },
             "attacker_id": {"type": "string", "description": "攻击方/施技方实体 ID"},
             "target_id": {"type": "string", "description": "目标实体 ID"},
@@ -923,12 +897,12 @@ def build_combat_resolve_schema() -> Dict[str, Any]:
             "defense": {
                 "type": "string",
                 "enum": ["none", "dodge", "counterattack"],
-                "description": "目标防御动作：闪避平级防守方胜，反击须严格高于攻击方且平局攻方胜",
+                "description": "目标防御动作（仅近战/战技生效）：闪避平级防守方胜，反击须严格高于攻击方且平局攻方胜；远程攻击（枪械/投掷）不可闪避或反击，须传 none",
             },
             "attack_kind": {
                 "type": "string",
                 "enum": ["melee", "ranged"],
-                "description": "攻击类型：melee 近战 / ranged 远程火器；缺省按技能名自动推断（射击/火器类为 ranged，其余为 melee），远程禁反击可跃入掩体",
+                "description": "攻击类型：melee 近战 / ranged 远程（枪械/投掷，不可闪避或反击）；缺省按技能名自动推断（射击/火器/投掷类为 ranged，其余为 melee）",
             },
             "damage_type": {
                 "type": "string",
@@ -961,7 +935,7 @@ def build_combat_resolve_schema() -> Dict[str, Any]:
             },
             "defense_bonus_penalty_dice": {
                 "type": "integer",
-                "description": "防守方防御检定（闪避/反击/跃入掩体）的奖惩骰：正=奖励，负=惩罚",
+                "description": "防守方防御检定（近战闪避/反击）的奖惩骰：正=奖励，负=惩罚",
             },
             "defense_skill": {"type": "string", "description": "防御用技能名；缺省按防御动作推断"},
             "damage_expression": {"type": "string", "description": "武器伤害表达式（如 1D6、2D6+2）"},

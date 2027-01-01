@@ -648,7 +648,7 @@ def build_default_runner(
         "attacker_id", "target_id", "attack_skill", "damage_expression",
         "damage_bonus", "target_armor", "difficulty", "bonus_penalty_dice",
         "attack_kind", "damage_type", "malfunction", "shots", "surprise",
-        "outnumbered",
+        "outnumbered", "defense_bonus_penalty_dice",
     )
 
     def _run_combat_resolve(**kwargs: Any) -> dict:

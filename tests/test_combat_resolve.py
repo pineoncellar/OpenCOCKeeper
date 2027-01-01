@@ -443,54 +443,44 @@ def test_melee_blunt_extreme_takes_max_without_rolling(storage, world_id):
 
 
 # ============================================
-# 远程火器：禁反击、跃入掩体、卡壳、多发点射
+# 远程火器：禁闪避反击、掩体惩罚骰、卡壳、多发点射
 # ============================================
 
-def test_ranged_counterattack_raises(storage, world_id):
+def test_ranged_rejects_dodge_and_counterattack(storage, world_id):
     _make(storage, world_id, "atk", etype="PC")
     _make(storage, world_id, "tgt")
-    with pytest.raises(ValueError, match="远程攻击不可反击"):
-        combat_resolve(storage, {
-            "world_id": world_id, "action": "strike",
-            "attacker_id": "atk", "target_id": "tgt",
-            "attack_skill": "手枪", "attack_kind": "ranged",
-            "defense": "counterattack", "damage_expression": "1D6",
-        }, rng=SeqRng([]))
+    # 状态：手枪显式传 attack_kind、投掷省略自动推断，两种远程对闪避/反击均须拒绝
+    cases = [
+        {"attack_skill": "手枪", "attack_kind": "ranged"},
+        {"attack_skill": "投掷"},
+    ]
+    for case in cases:
+        for defense in ("counterattack", "dodge"):
+            with pytest.raises(ValueError, match="远程攻击（枪械/投掷）无法闪避或反击"):
+                combat_resolve(storage, {
+                    "world_id": world_id, "action": "strike",
+                    "attacker_id": "atk", "target_id": "tgt",
+                    **case, "defense": defense,
+                    "damage_expression": "1D6",
+                }, rng=SeqRng([]))
 
 
-def test_ranged_dive_for_cover_success_adds_penalty_die(storage, world_id):
+def test_ranged_cover_penalty_die_applied_with_defense_none(storage, world_id):
     _make(storage, world_id, "atk", etype="PC")
     _make(storage, world_id, "tgt")
-    # 闪避 12 EXTREME 跃入掩体成功 → 射击附 1 枚惩罚骰：52/82 取大 82 > 60 未命中
+    # 目标已在掩体后：手枪 60 附 1 枚惩罚骰，候选 52/82 取大 82 > 60 未命中
     r = combat_resolve(storage, {
         "world_id": world_id, "action": "strike",
         "attacker_id": "atk", "target_id": "tgt",
         "attack_skill": "手枪", "attack_kind": "ranged",
-        "defense": "dodge", "damage_expression": "1D6",
-    }, rng=SeqRng([1, 2, 5, 2, 8]))
+        "defense": "none", "bonus_penalty_dice": -1,
+        "damage_expression": "1D6",
+    }, rng=SeqRng([5, 2, 8]))
     assert r["check"]["bonus_penalty_dice"] == -1
     assert r["outcome"]["attacker_hits"] is False
-    assert r["outcome"]["dive_for_cover_succeeded"] is True
+    assert r["outcome"]["defense"] == "none"
+    assert r["extra_checks"] == []
     assert r["damage"] is None
-    assert "跃入掩体（须放弃下次攻击）" in r["summary_for_agent"]
-    assert "闪避" in [c.get("skill_or_attribute") for c in r["extra_checks"]]
-
-
-def test_ranged_dive_for_cover_failure_no_penalty(storage, world_id):
-    _make(storage, world_id, "atk", etype="PC")
-    _make(storage, world_id, "tgt")
-    # 闪避 88 失败 → 不加惩罚骰，手枪 52 REGULAR 命中，伤害 4
-    r = combat_resolve(storage, {
-        "world_id": world_id, "action": "strike",
-        "attacker_id": "atk", "target_id": "tgt",
-        "attack_skill": "手枪", "attack_kind": "ranged",
-        "defense": "dodge", "damage_expression": "1D6",
-    }, rng=SeqRng([8, 8, 5, 2, 4]))
-    assert r["check"]["bonus_penalty_dice"] == 0
-    assert r["outcome"]["dive_for_cover_succeeded"] is False
-    assert r["outcome"]["attacker_hits"] is True
-    assert r["damage"]["total"] == 4
-    assert r["state_diff"]["numeric_changes"] == {"tgt.hp": -4}
 
 
 def test_defense_bonus_penalty_dice_positive_is_bonus(storage, world_id):
@@ -673,11 +663,13 @@ def test_suspend_preserves_new_params(storage, world_id):
         "attack_skill": "手枪", "damage_expression": "1D6",
         "attack_kind": "ranged", "damage_type": "blunt",
         "malfunction": 90, "shots": 2, "surprise": True, "outnumbered": True,
+        "defense_bonus_penalty_dice": 1,
     }, rng=SeqRng([]))
     sus = r["suspend"]
     assert sus["attack_kind"] == "ranged" and sus["damage_type"] == "blunt"
     assert sus["malfunction"] == 90 and sus["shots"] == 2
     assert sus["surprise"] is True and sus["outnumbered"] is True
+    assert sus["defense_bonus_penalty_dice"] == 1
     assert r["state_diff"]["numeric_changes"] == {}
 
 
@@ -705,19 +697,21 @@ def test_infer_attack_kind_ranged_when_omitted_and_respects_explicit_override(
     }, rng=SeqRng([]))
     assert sus["suspend"]["attack_kind"] == "ranged"
 
-    with pytest.raises(ValueError, match="远程攻击不可反击"):
-        combat_resolve(storage, {
-            "world_id": world_id, "action": "strike",
-            "attacker_id": "atk", "target_id": "tgt",
-            "attack_skill": "手枪", "defense": "counterattack",
-            "damage_expression": "1D6",
-        }, rng=SeqRng([]))
+    # 省略 attack_kind 时手枪仍按远程结算：闪避/反击一律拒绝
+    for defense in ("counterattack", "dodge"):
+        with pytest.raises(ValueError, match="远程攻击（枪械/投掷）无法闪避或反击"):
+            combat_resolve(storage, {
+                "world_id": world_id, "action": "strike",
+                "attacker_id": "atk", "target_id": "tgt",
+                "attack_skill": "手枪", "defense": defense,
+                "damage_expression": "1D6",
+            }, rng=SeqRng([]))
 
-    dive = combat_resolve(storage, {
+    # 状态：defense=none 直接按远程结算，82 失手但仍带远程标记
+    miss = combat_resolve(storage, {
         "world_id": world_id, "action": "strike",
         "attacker_id": "atk", "target_id": "tgt",
-        "attack_skill": "手枪", "defense": "dodge",
+        "attack_skill": "手枪", "defense": "none",
         "damage_expression": "1D6",
-    }, rng=SeqRng([1, 2, 5, 2, 8]))
-    assert dive["outcome"]["dive_for_cover_succeeded"] is True
-    assert dive["outcome"]["attacker_hits"] is False
+    }, rng=SeqRng([8, 2]))
+    assert miss["outcome"]["attack_kind"] == "ranged"
