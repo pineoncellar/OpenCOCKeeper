@@ -16,7 +16,12 @@ from typing import Any, Awaitable, Callable, Optional
 
 from src.agent.assembler import assemble
 from src.agent import storylets as storylets_runtime
-from src.agent.combat import BATTLE_TAG, read_combat, render_combat_intro
+from src.agent.combat import (
+    BATTLE_TAG,
+    read_combat,
+    render_combat_intro,
+    sync_round_progress,
+)
 from src.agent.loop import _brief, build_default_runner, run_tool_loop
 from src.core.config import get_settings
 from src.core.log import get_logger
@@ -221,6 +226,32 @@ class Director:
                     next_combat_runtime["round_num"] = combat_state["round_num"]
                 if "notes" in combat_state:
                     next_combat_runtime["notes"] = combat_state["notes"]
+            if next_combat_runtime.get("in_combat"):
+                # 状态：叠加态实体表供本轮进度同步判定失能与行动顺位
+                view_entities = {
+                    entity["id"]: apply_diffs_to_entity(
+                        entity, runner.collected_diffs
+                    )
+                    for entity in self._storage.get_entities(world_id)
+                }
+                newly_acted = list(runner.acted_in_turn)
+                if combat_state and combat_state.get("acted_ids"):
+                    newly_acted.extend(combat_state["acted_ids"])
+                prev_actor = str(prev_combat.get("current_actor") or "").strip()
+                # 状态：主动回合的 PC 非 combat_resolve 行动也计为已行动，反应轮不误吞玩家回合
+                if (
+                    prev_combat.get("in_combat")
+                    and not prev_combat.get("pending_attack")
+                    and prev_actor
+                    and (view_entities.get(prev_actor) or {}).get("type") == "PC"
+                ):
+                    newly_acted.append(prev_actor)
+                next_combat_runtime = sync_round_progress(
+                    next_combat_runtime,
+                    view_entities,
+                    newly_acted=newly_acted,
+                    explicit_current=(combat_state or {}).get("current_actor"),
+                )
         if next_combat_runtime != raw_prev_combat:
             context_data["combat_runtime"] = next_combat_runtime
         if runner.created_entity_ids:

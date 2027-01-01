@@ -96,6 +96,30 @@ def normalize_pending_attack(raw: Any) -> Optional[dict]:
     return out
 
 
+def _normalize_acted_ids(raw: Any) -> List[str]:
+    """规范化已行动实体 ID 列表：丢弃空值，去重并保序。"""
+    out: List[str] = []
+    if not isinstance(raw, (list, tuple)):
+        return out
+    for item in raw:
+        eid = str(item or "").strip()
+        if eid and eid not in out:
+            out.append(eid)
+    return out
+
+
+def _order_ids(cc: dict) -> List[str]:
+    """提取先攻序中的实体 ID 序列（过滤空项）。"""
+    out: List[str] = []
+    for entry in (cc or {}).get("turn_order") or []:
+        if not isinstance(entry, dict):
+            continue
+        eid = str(entry.get("entity_id") or "").strip()
+        if eid:
+            out.append(eid)
+    return out
+
+
 def read_combat(storage, world_id: str) -> dict:
     """读取规范化战况记录态；旧存档仅含 pending_reaction 时自动映射为 pending_attack。"""
     cc = storage.get_combat_runtime(world_id) or {}
@@ -106,12 +130,28 @@ def read_combat(storage, world_id: str) -> dict:
         round_num = int(cc.get("round_num") or 1)
     except (TypeError, ValueError):
         round_num = 1
+    turn_order = list(cc.get("turn_order") or [])
+    pending = normalize_pending_attack(pending_raw)
+    acted_ids = _normalize_acted_ids(cc.get("acted_ids"))
+    current_actor = str(cc.get("current_actor") or "").strip() or None
+    if current_actor is None and pending:
+        current_actor = str(pending.get("attacker_id") or "").strip() or None
+    if current_actor is None:
+        # 状态：旧存档缺省时按先攻序推断首个未行动且未失能者
+        entities = {e["id"]: e for e in storage.get_entities(world_id)}
+        for eid in _order_ids({"turn_order": turn_order}):
+            if eid in acted_ids or _incapacitated(entities.get(eid)):
+                continue
+            current_actor = eid
+            break
     return {
         "in_combat": bool(cc.get("in_combat", False)),
         "round_num": round_num,
-        "turn_order": list(cc.get("turn_order") or []),
-        "pending_attack": normalize_pending_attack(pending_raw),
+        "turn_order": turn_order,
+        "pending_attack": pending,
         "notes": str(cc.get("notes") or ""),
+        "acted_ids": acted_ids,
+        "current_actor": current_actor,
     }
 
 
@@ -182,7 +222,66 @@ def build_combat_runtime(
         "turn_order": turn_order,
         "pending_attack": None,
         "notes": "",
+        "acted_ids": [],
+        "current_actor": turn_order[0]["entity_id"] if turn_order else None,
     }
+
+
+def next_unacted_actor(cc: dict, entities: Dict[str, dict]) -> Optional[str]:
+    """沿先攻序返回首个既不在 acted_ids 中又未失能的实体 ID。"""
+    acted = set(_normalize_acted_ids((cc or {}).get("acted_ids")))
+    for eid in _order_ids(cc):
+        if eid in acted:
+            continue
+        if _incapacitated((entities or {}).get(eid)):
+            continue
+        return eid
+    return None
+
+
+def sync_round_progress(
+    cc: dict,
+    entities: Dict[str, dict],
+    *,
+    newly_acted: Optional[List[str]] = None,
+    explicit_current: Optional[str] = None,
+) -> dict:
+    """纯计算推进本轮行动进度：并入已行动者、整轮走完自动回卷并定当前回合归属。"""
+    out = dict(cc or {})
+    out["acted_ids"] = _normalize_acted_ids(out.get("acted_ids"))
+    out["current_actor"] = str(out.get("current_actor") or "").strip() or None
+    if not out.get("in_combat"):
+        return out
+    order = _order_ids(out)
+    pending = out.get("pending_attack")
+    pending = pending if isinstance(pending, dict) and pending else None
+    suspended = str((pending or {}).get("attacker_id") or "").strip()
+    acted = list(out["acted_ids"])
+    for eid in _normalize_acted_ids(newly_acted):
+        # 状态：挂起攻击的攻击者尚在等玩家应对，不记为已动完
+        if eid not in order or eid in acted or eid == suspended:
+            continue
+        acted.append(eid)
+    out["acted_ids"] = acted
+    if pending is None:
+        movable = [
+            eid for eid in order if not _incapacitated((entities or {}).get(eid))
+        ]
+        if movable and all(eid in acted for eid in movable):
+            try:
+                out["round_num"] = int(out.get("round_num") or 1) + 1
+            except (TypeError, ValueError):
+                out["round_num"] = 2
+            out["acted_ids"] = []
+    if suspended:
+        out["current_actor"] = suspended
+    else:
+        explicit = str(explicit_current or "").strip()
+        if explicit and explicit in order:
+            out["current_actor"] = explicit
+        else:
+            out["current_actor"] = next_unacted_actor(out, entities)
+    return out
 
 
 def start_combat(
@@ -385,6 +484,10 @@ def render_combat_snapshot(
         lines.append(_render_fighter_panel(entity))
     if order:
         round_num = (cc or {}).get("round_num") or 1
+        acted = set(_normalize_acted_ids((cc or {}).get("acted_ids")))
+        current_actor = str((cc or {}).get("current_actor") or "").strip() or (
+            next_unacted_actor(cc or {}, entities) or ""
+        )
         seq: List[str] = []
         for index, entry in enumerate(order, start=1):
             eid = entry.get("entity_id")
@@ -393,12 +496,22 @@ def render_combat_snapshot(
             mark = ""
             if _incapacitated(entity):
                 mark = "（已倒下）"
+            elif eid == current_actor:
+                mark = "（◀ 当前回合）"
+            elif eid in acted:
+                mark = "（已行动）"
             elif entry.get("ready_gun"):
                 mark = "（拔枪待击）"
             seq.append(f"{index}.{label}{mark}")
         lines.append(
             f"【先攻参考序】（第 {round_num} 轮）" + " → ".join(seq)
         )
+        pending_raw = (cc or {}).get("pending_attack")
+        has_pending = isinstance(pending_raw, dict) and bool(pending_raw)
+        if not has_pending and current_actor:
+            lines.append(
+                f"【当前回合】轮到 {_entity_label(entities, current_actor)} 行动。"
+            )
     notes = str((cc or {}).get("notes") or "").strip()
     if notes:
         lines.append(f"【战况便签】{notes}")
@@ -414,7 +527,8 @@ def render_combat_snapshot(
         threat_text = f"威胁：{threat}。" if threat else ""
         lines.append(
             f"【待响应攻击】{atk} 向 {tgt} 发起 {skill}（伤害 {dmg}）。"
-            f"{threat_text}攻击检定尚未投骰，等待玩家声明防御或采取特殊行动。"
+            f"{threat_text}此刻为 {atk} 的攻击回合（非 {tgt} 的主动回合），"
+            f"攻击检定尚未投骰，仅等待玩家对本次攻击做出应对。"
         )
     return "\n".join(lines)
 

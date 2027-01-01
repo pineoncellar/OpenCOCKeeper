@@ -98,6 +98,8 @@ class ToolRunner:
         self.created_entity_ids: List[str] = []
         # 本轮是否调用过 combat_resolve（供战斗演播判定）
         self.combat_resolved: bool = False
+        # 本轮已完成主动行动（strike/maneuver）的实体 ID，供轮次进度记录
+        self.acted_in_turn: List[str] = []
         # 战斗结算的行动者白名单（已退役，保留字段兼容旧引用）
         self.actor_pool: Optional[set] = None
         # 本轮主 Agent 实际翻开的有效 Storylet 卡片（按 ID 去重），供回合后局部结算
@@ -135,6 +137,7 @@ class ToolRunner:
         self.pending_attack_consumed = False
         self.created_entity_ids = []
         self.combat_resolved = False
+        self.acted_in_turn = []
 
     def reset_opened_storylets(self) -> None:
         """清空本轮翻开的 Storylet 卡片记录（新一轮决策前调用）。"""
@@ -680,6 +683,16 @@ def build_default_runner(
         if used_pending and result.get("ok"):
             runner.pending_attack_consumed = True
             runner.pending_attack = None
+        # 状态：仅记录已结算的主动行动者，软记录不拦截任何后续调用
+        if (
+            action in ("strike", "maneuver")
+            and not result.get("dry_run")
+            and not payload.get("is_counterattack")
+            and result.get("ok")
+        ):
+            actor = str(payload.get("attacker_id") or "").strip()
+            if actor and actor not in runner.acted_in_turn:
+                runner.acted_in_turn.append(actor)
         main_check = result.get("check")
         extras = [
             c for c in (result.get("extra_checks") or []) if c is not main_check

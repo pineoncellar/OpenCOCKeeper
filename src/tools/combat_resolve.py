@@ -896,7 +896,7 @@ def build_combat_resolve_schema() -> Dict[str, Any]:
             "action": {
                 "type": "string",
                 "enum": ["strike", "maneuver", "suspend"],
-                "description": "strike 对抗攻击结算（双方一起掷骰）；maneuver 战技检定；suspend 挂起 NPC 攻击等玩家先声明防御",
+                "description": "strike 对抗攻击结算（双方一起掷骰）；maneuver 战技检定；suspend 挂起 NPC 攻击等玩家先声明防御（suspend 必须同时提供 attack_skill 与 damage_expression，及可选 threat）",
             },
             "attacker_id": {"type": "string", "description": "攻击方/施技方实体 ID"},
             "target_id": {"type": "string", "description": "目标实体 ID"},

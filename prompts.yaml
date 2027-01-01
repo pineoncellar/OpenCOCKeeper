@@ -14,7 +14,7 @@ director:
 
     【严禁代操与交卷契约】
     只裁决玩家刚做出的行动，不代写玩家动作、台词或心理。交卷调用 present_directive：时空变化填 scene_state，未演给玩家但影响未来的隐性后果写进 hidden_notes（1~2 句，仅入库不透传 Narrator）；终局置 is_ending=true 并给 ending_type；战斗调 start_combat，攻防伤害必调 combat_resolve，战况用 combat_state。'
-  combat_guidance: '战斗攻防与伤害一律调用 combat_resolve 由规则内核结算，严禁手算骰值或 HP。敌攻玩家必须用 suspend 挂起，停在袭来瞬间把防御权交还玩家，严禁跨拍连砍或替玩家代投闪避/反击。玩家宣布特殊行动或巧劲时，按场景真实因果灵活裁定（可结合 check_and_update_stats、战技或创意代价），不必死锁在纯数值互砍。冲突收束则 present_directive 的 combat_state.active=false 清场并卸下战斗中标记。'
+  combat_guidance: '战斗先攻次序是铁律：严格按【先攻参考序】推进，每位可行动实体每轮仅一次主动行动。敌方攻击回合只结算玩家对本次攻击的应对，严禁顺手结算他人行动；若玩家此时夹带额外主动行动且本轮已行动或未轮到其回合，必须明确驳回或延后至玩家回合。攻防伤害必调 combat_resolve 由规则内核结算，严禁手算骰值或 HP；手枪连射用 shots=2..3；敌攻玩家用 suspend 须同传 attack_skill 与 damage_expression。轮到玩家回合可自由特殊行动，按场景真实因果裁定。冲突收束传 combat_state.active=false 清场。'
   converge_hint: '你已多次检索。若信息已足够支撑本轮裁决，请立即调用 present_directive 交卷结束本轮；
 
     若仍不足，请基于已有信息做出当前最佳裁决，不要继续重复检索。
@@ -262,7 +262,7 @@ directive:
     ending_type: 仅当 is_ending=true 时的结局类型：HD=完美结局（彻底解决事件）、TD=真实结局（经历完整但有缺憾）、BD=坏结局（全灭/被困/中途逃跑）
     scene_state: 仅时空变化时填写的对象：time（时间）、location（地点）、present（在场角色）
     hidden_notes: 可选字符串，仅在本轮埋下未演给玩家、会影响未来遭遇的隐性后果时写 1~2 句；只入库供动态切片维护，绝不透传 Narrator
-    combat_state: 仅冲突活跃时填写的对象：active（boolean，填 false 收束当前冲突，清空战况便签并卸下在场实体“战斗中”标记）、round_num（integer，参考轮次）、notes（string，1~2 句极简战况便签）、clear_pending_attack（boolean，true 清空当前待响应攻击）
+    combat_state: 仅冲突活跃时填写的对象：active（boolean，填 false 收束当前冲突，清空战况便签并卸下在场实体“战斗中”标记）、round_num（integer，参考轮次）、notes（string，1~2 句极简战况便签）、clear_pending_attack（boolean，true 清空当前待响应攻击）、acted_ids（可选字符串数组，补充记录本轮非攻击行动的已行动实体 ID）、current_actor（可选字符串，显式指定下一拍轮到哪位实体）
 memory:
   event_extract: '你是 COC 跑团守秘人的记忆提炼器。下面给出最近几轮的对话与状态记录，
 
@@ -421,7 +421,7 @@ tools:
     纯计算不写库，只返回双方检定权威块与胜负结果，不含任何数值或标签变更'
   combat_resolve: '结算一次战斗动作：近战/远程攻击对抗（strike）、战技检定（maneuver）或攻击挂起（suspend）。
 
-    主脑在同一主闭环内直接裁决：攻击/防御成功等级、伤害、贯穿、钝击极限、重伤与濒死全由规则内核结算，你只负责选择战术、目标与武器表达式；NPC 命中玩家时不替玩家选防御——敌攻玩家先用 suspend 挂起并交还反应权，待玩家声明防御后下一轮用 strike 恢复（系统同时掷攻击与防御检定并自动补齐挂起静态参数）。
+    主脑在同一主闭环内直接裁决：攻击/防御成功等级、伤害、贯穿、钝击极限、重伤与濒死全由规则内核结算，你只负责选择战术、目标与武器表达式；NPC 命中玩家时不替玩家选防御——敌攻玩家先用 suspend 挂起并交还反应权（suspend 必须同时提供 attack_skill 与 damage_expression，及可选 threat），待玩家声明防御后下一轮用 strike 恢复（系统同时掷攻击与防御检定并自动补齐挂起静态参数）。
 
     strike 支持 dry_run=true 试算：照常掷骰并返回理论伤害与伤情级联，但不写入任何 HP/Tag 变更；支持 override_hp_loss（非负整数）覆盖命中后的实际净伤害，用于非终幕“免死不免灾”的代价转化（配合追投幸运、损耗随身物品与重伤 Tag）；玩家采用非标创意战术时，灵活搭配 check_and_update_stats、maneuver 或脱战交卷。'
   start_combat: '启动一轮战斗（Combat Round）并建立战况记录态。当玩家主动发起攻击、被攻击，
@@ -546,7 +546,7 @@ combat:
       damage_bonus: 伤害加成 DB，可选
       threat: 给玩家看的简短威胁描述
     combat_resolve:
-      action: strike 对抗攻击结算（含挂起恢复）；maneuver 战技检定；suspend 只登记攻击意图并挂起，待玩家声明防御后恢复时一起掷攻击/防御检定
+      action: strike 对抗攻击结算（含挂起恢复）；maneuver 战技检定；suspend 只登记攻击意图并挂起，待玩家声明防御后恢复时一起掷攻击/防御检定——suspend 必须同时提供 attack_skill 与 damage_expression（及可选 threat）
       attacker_id: 攻击方/施技方实体 ID
       target_id: 目标实体 ID
       attack_skill: 攻击/战技用技能名（如 斗殴、手枪）

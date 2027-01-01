@@ -630,3 +630,164 @@ async def test_sudden_ranged_strike_without_start_combat(storage, world_id, fake
     assert storage.get_combat_runtime(world_id) == {}
     assert read_combat(storage, world_id)["in_combat"] is False
     assert "【当前冲突态势】" not in assemble(storage, world_id).prompt
+
+
+# ============================================
+# 9. 记录态先攻进度与行动次序提示
+# ============================================
+
+async def test_snapshot_marks_turn_progress_and_pending_wording(storage, world_id, fake_llm):
+    """L4 先攻序标当前回合/已行动，追加【当前回合】提示，待响应攻击文案纠偏。"""
+    _seed_pc(storage, world_id)
+    _make_npc(storage, world_id, "monster", "缝合胚蜕", hp=20)
+
+    # 第 1 轮：开战——先攻序首位（PC）为当前回合
+    await _run_turn(
+        storage, world_id, fake_llm,
+        [
+            [_call("c1", "start_combat", {
+                "participant_ids": ["player_01", "monster"],
+            })],
+            [_present("### 规则裁决\n- 冲突爆发。", combat_state={"notes": "走廊遭遇"})],
+        ],
+        "我拔剑迎上去", rng=SeqRng([]),
+    )
+    cc1 = read_combat(storage, world_id)
+    assert cc1["acted_ids"] == []
+    assert cc1["current_actor"] == "player_01"
+    prompt1 = assemble(storage, world_id).prompt
+    assert "洪亭（◀ 当前回合）" in prompt1
+    assert "【当前回合】轮到 洪亭(player_01) 行动。" in prompt1
+
+    # 第 2 轮：PC 主动出手，行动后轮到怪物
+    await _run_turn(
+        storage, world_id, fake_llm,
+        [
+            [_call("c1", "combat_resolve", {
+                "action": "strike",
+                "attacker_id": "player_01", "target_id": "monster",
+                "attack_skill": "格斗", "defense": "none",
+                "damage_expression": "1D6",
+            })],
+            [_present("### 规则裁决\n- 长剑砍中怪物。")],
+        ],
+        "我挥剑砍向怪物", rng=SeqRng([5, 2, 3]),
+    )
+    cc2 = read_combat(storage, world_id)
+    assert cc2["acted_ids"] == ["player_01"]
+    assert cc2["current_actor"] == "monster"
+    prompt2 = assemble(storage, world_id).prompt
+    assert "洪亭（已行动）" in prompt2
+    assert "缝合胚蜕（◀ 当前回合）" in prompt2
+    assert "【当前回合】轮到 缝合胚蜕(monster) 行动。" in prompt2
+
+    # 第 3 轮：怪物挂起攻击——文案纠偏，不再出现“或采取特殊行动”
+    await _run_turn(
+        storage, world_id, fake_llm,
+        [
+            [_call("c1", "combat_resolve", {
+                "action": "suspend",
+                "attacker_id": "monster", "target_id": "player_01",
+                "attack_skill": "斗殴", "damage_expression": "1D6",
+                "threat": "利爪撕咬",
+            })],
+            [_present("### 规则裁决\n- 怪物扑来，攻击挂起。")],
+        ],
+        "我盯着扑来的怪物", rng=SeqRng([]),
+    )
+    prompt3 = assemble(storage, world_id).prompt
+    assert "【待响应攻击】" in prompt3
+    assert "或采取特殊行动" not in prompt3
+    assert "此刻为 缝合胚蜕(monster) 的攻击回合（非 洪亭(player_01) 的主动回合）" in prompt3
+    assert "仅等待玩家对本次攻击做出应对" in prompt3
+    # 挂起期间不渲染【当前回合】主动提示
+    assert "【当前回合】" not in prompt3
+
+
+async def test_reaction_round_marks_only_enemy_and_round_rolls_over(storage, world_id, fake_llm):
+    """反应轮只将敌方记为已行动，不吞玩家回合；整轮可行动者均动完自动回卷。"""
+    _seed_pc(storage, world_id)
+    await _open_and_suspend(storage, world_id, fake_llm, rng=SeqRng([]))
+    cc1 = read_combat(storage, world_id)
+    assert cc1["acted_ids"] == []
+    assert cc1["current_actor"] == "monster"
+
+    # 第 2 轮：玩家声明闪避——只消费敌方挂起攻击，敌方计为已行动
+    await _run_turn(
+        storage, world_id, fake_llm,
+        [
+            [_call("c1", "combat_resolve", {
+                "action": "strike",
+                "attacker_id": "monster", "target_id": "player_01",
+                "defense": "dodge",
+            })],
+            [_present("### 规则裁决\n- 玩家勉强避开利爪。")],
+        ],
+        "我往侧面扑开", rng=SeqRng([3, 2, 7, 8, 4]),
+    )
+    cc2 = read_combat(storage, world_id)
+    assert cc2["acted_ids"] == ["monster"]
+    assert cc2["current_actor"] == "player_01"
+    assert cc2["round_num"] == 1
+
+    # 第 3 轮：PC 出手，整轮可行动者全数动完 → 自动回卷到第 2 轮
+    await _run_turn(
+        storage, world_id, fake_llm,
+        [
+            [_call("c1", "combat_resolve", {
+                "action": "strike",
+                "attacker_id": "player_01", "target_id": "monster",
+                "attack_skill": "格斗", "defense": "none",
+                "damage_expression": "1D6",
+            })],
+            [_present("### 规则裁决\n- 玩家反击得手。")],
+        ],
+        "我反手劈向怪物", rng=SeqRng([5, 2, 3]),
+    )
+    cc3 = read_combat(storage, world_id)
+    assert cc3["round_num"] == 2
+    assert cc3["acted_ids"] == []
+    assert cc3["current_actor"] == "player_01"
+
+
+async def test_special_action_counts_as_acted_and_rollback_restores_progress(
+    storage, world_id, fake_llm,
+):
+    """玩家主动回合的非 combat_resolve 特殊行动计入 acted_ids；单轮回档精确复原进度。"""
+    _seed_pc(storage, world_id)
+    _make_npc(storage, world_id, "monster", "缝合胚蜕", hp=20)
+    await _run_turn(
+        storage, world_id, fake_llm,
+        [
+            [_call("c1", "start_combat", {
+                "participant_ids": ["player_01", "monster"],
+            })],
+            [_present("### 规则裁决\n- 冲突爆发。", combat_state={"notes": "走廊遭遇"})],
+        ],
+        "我拔剑迎上去", rng=SeqRng([]),
+    )
+
+    # 第 2 轮：玩家拉电闸（非 combat_resolve）——自动记为已行动
+    await _run_turn(
+        storage, world_id, fake_llm,
+        [
+            [_call("c1", "check_and_update_stats", {
+                "entity_id": "player_01", "skill_or_attribute": "敏捷",
+            })],
+            [_present(
+                "### 规则裁决\n- 电闸跳火。",
+                combat_state={"notes": "电闸跳火，怪物被封在走廊"},
+            )],
+        ],
+        "我扑向走廊拉下电闸", rng=SeqRng([2, 0]),
+    )
+    cc2 = read_combat(storage, world_id)
+    assert cc2["acted_ids"] == ["player_01"]
+    assert cc2["current_actor"] == "monster"
+
+    # 单轮回档：精确复原 acted_ids 与 current_actor
+    storage.undo_turn(world_id, 2)
+    cc_back = read_combat(storage, world_id)
+    assert cc_back["acted_ids"] == []
+    assert cc_back["current_actor"] == "player_01"
+    assert cc_back["round_num"] == 1

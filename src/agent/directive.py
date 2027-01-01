@@ -84,6 +84,15 @@ def build_present_directive_schema() -> Dict[str, Any]:
                                 "type": "boolean",
                                 "description": "可选，为 true 时清空当前待响应攻击",
                             },
+                            "acted_ids": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "可选，补充记录本轮非攻击行动的已行动实体 ID",
+                            },
+                            "current_actor": {
+                                "type": "string",
+                                "description": "可选，显式指定下一拍轮到哪位实体",
+                            },
                         },
                     },
                 },
@@ -198,6 +207,18 @@ def extract_combat_state(arguments: Optional[dict]) -> Optional[Dict[str, Any]]:
         state["notes"] = notes.strip()
     if isinstance(value.get("clear_pending_attack"), bool):
         state["clear_pending_attack"] = value["clear_pending_attack"]
+    acted_raw = value.get("acted_ids")
+    if isinstance(acted_raw, (list, tuple)):
+        acted: List[str] = []
+        for item in acted_raw:
+            eid = str(item or "").strip()
+            if eid and eid not in acted:
+                acted.append(eid)
+        if acted:
+            state["acted_ids"] = acted
+    current_actor = value.get("current_actor")
+    if isinstance(current_actor, str) and current_actor.strip():
+        state["current_actor"] = current_actor.strip()
     return state or None
 
 
