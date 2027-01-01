@@ -242,6 +242,88 @@ def test_undo_from_restores_scene_state_range(storage, world_id, fake_llm):
     assert storage.get_scene_state(world_id) == {}
 
 
+def test_undo_turn_restores_combat_runtime(storage, world_id):
+    """单轮写入活跃冲突态，undo_turn 精确恢复回 {}。"""
+    combat = {"active": True, "round": 1, "participants": ["pc_01"]}
+    storage.commit_turn(world_id, 1, state_diff={}, combat_runtime=combat)
+    assert storage.get_combat_runtime(world_id) == combat
+
+    storage.undo_turn(world_id, 1)
+    assert storage.get_combat_runtime(world_id) == {}
+
+
+def test_undo_from_restores_combat_runtime_snapshots(storage, world_id):
+    """多轮连续变更 combat_runtime，undo_from 到中间轮或开战前均精确恢复。"""
+    t1 = {"active": True, "phase": "combat", "round": 1}
+    t2 = {"active": True, "phase": "suspended", "round": 1}
+    storage.commit_turn(world_id, 1, state_diff={}, combat_runtime=t1)
+    storage.commit_turn(world_id, 2, state_diff={}, combat_runtime=t2)
+    storage.commit_turn(world_id, 3, state_diff={}, combat_runtime={})
+    assert storage.get_combat_runtime(world_id) == {}
+
+    storage.undo_from(world_id, 2)
+    assert storage.get_combat_runtime(world_id) == t1
+
+    storage.undo_from(world_id, 1)
+    assert storage.get_combat_runtime(world_id) == {}
+
+
+def test_undo_turn_deletes_created_entity(storage, world_id):
+    """created_entity_ids 配合 state_diff 改血量/Tag 后，undo_turn 无报错并删实体。"""
+    storage.create_entity(world_id, "npc_01", "NPC", "暴徒", hp=10, hp_max=10)
+    storage.commit_turn(
+        world_id,
+        1,
+        state_diff={
+            "numeric_changes": {"npc_01.hp": -3},
+            "tags": {"npc_01": {"added": ["受伤"]}},
+        },
+        context_data={"created_entity_ids": ["npc_01"]},
+    )
+    entity = storage.get_entity(world_id, "npc_01")
+    assert entity["hp"] == 7 and "受伤" in entity["tags"]
+
+    storage.undo_turn(world_id, 1)
+    assert storage.get_entity(world_id, "npc_01") is None
+
+
+def test_undo_from_deletes_created_entities(storage, world_id):
+    """多轮新建实体随 undo_from 回档彻底删除，早于目标轮的实体保留。"""
+    storage.create_entity(world_id, "npc_01", "NPC", "暴徒", hp=10, hp_max=10)
+    storage.commit_turn(
+        world_id,
+        1,
+        state_diff={"numeric_changes": {"npc_01.hp": -3}},
+        context_data={"created_entity_ids": ["npc_01"]},
+    )
+    storage.create_entity(world_id, "npc_02", "NPC", "同伙", hp=8, hp_max=8)
+    storage.commit_turn(
+        world_id,
+        2,
+        state_diff={
+            "numeric_changes": {"npc_02.hp": -2},
+            "tags": {"npc_02": {"added": ["倒地"]}},
+        },
+        context_data={"created_entity_ids": ["npc_02"]},
+    )
+
+    storage.undo_from(world_id, 2)
+    assert storage.get_entity(world_id, "npc_02") is None
+    assert storage.get_entity(world_id, "npc_01") is not None
+
+    storage.undo_from(world_id, 1)
+    assert storage.get_entity(world_id, "npc_01") is None
+
+
+def test_undo_turn_without_combat_preserves_runtime(storage, world_id):
+    """常规轮回档不携带 combat_runtime 变更，不影响既有战场切片。"""
+    storage.set_combat_runtime(world_id, {"active": True, "round": 2})
+    storage.commit_turn(world_id, 1, state_diff={})
+
+    storage.undo_turn(world_id, 1)
+    assert storage.get_combat_runtime(world_id) == {"active": True, "round": 2}
+
+
 # ============================================
 # 摘要快照回档与 trace 清理
 # ============================================
