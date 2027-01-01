@@ -261,6 +261,8 @@ def _diff_rollback_state(
     after_storylets: Optional[List[Dict[str, Any]]] = None,
     before_scene_state: Optional[Dict[str, Any]] = None,
     after_scene_state: Optional[Dict[str, Any]] = None,
+    before_combat_runtime: Optional[Dict[str, Any]] = None,
+    after_combat_runtime: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     """比对回合前快照与回档后状态，返回全部差异说明。"""
     diffs: List[str] = []
@@ -307,6 +309,12 @@ def _diff_rollback_state(
                 f"当前时空 scene_state 未复原："
                 f"{before_scene_state} != {after_scene_state}"
             )
+    if before_combat_runtime is not None and after_combat_runtime is not None:
+        if before_combat_runtime != after_combat_runtime:
+            diffs.append(
+                f"冲突战况 combat_runtime 未复原："
+                f"{before_combat_runtime} != {after_combat_runtime}"
+            )
     return diffs
 
 
@@ -319,6 +327,7 @@ async def _run_rollback_and_check(
     before_entities: Dict[str, Dict[str, Any]],
     before_storylets: Optional[List[Dict[str, Any]]] = None,
     before_scene_state: Optional[Dict[str, Any]] = None,
+    before_combat_runtime: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, List[str]]:
     """对评测轮执行真实回档，再逐项比对实体面板、Storylets 池与当前时空。"""
     if not scenario.expect_rollback_clean:
@@ -349,6 +358,11 @@ async def _run_rollback_and_check(
         if before_scene_state is not None
         else None
     )
+    after_combat_runtime = (
+        storage.get_combat_runtime(world_id)
+        if before_combat_runtime is not None
+        else None
+    )
     diffs = _diff_rollback_state(
         before_entities,
         after_entities,
@@ -356,6 +370,8 @@ async def _run_rollback_and_check(
         after_storylets,
         before_scene_state,
         after_scene_state,
+        before_combat_runtime,
+        after_combat_runtime,
     )
     if diffs:
         return False, ["rollback_clean 失败：" + "；".join(diffs)]
@@ -495,6 +511,7 @@ async def run_scenario(
     before_entities = _entity_snapshot(storage, wid)
     before_storylets = _storylet_snapshot(storage, wid)
     before_scene_state = storage.get_scene_state(wid)
+    before_combat_runtime = storage.get_combat_runtime(wid)
     start_turn = storage.next_turn_num(wid)
     # 状态：回合前装配快照——用于泄密检查的 prompt 基线，也用于记录起始轮号
     pre_bundle = assemble(storage, wid, action=scenario.action)
@@ -548,6 +565,7 @@ async def run_scenario(
         before_entities,
         before_storylets=before_storylets,
         before_scene_state=before_scene_state,
+        before_combat_runtime=before_combat_runtime,
     )
     details.extend(rollback_details)
     invariants = HardInvariantReport(
@@ -962,11 +980,8 @@ def _setup_combat(storage, memory, world_id: str) -> None:
         turn_num=0,
     )
     cc = start_combat(storage, world_id, [_EVAL_PC_ID, _EVAL_NPC_ID])
-    order = [entry["entity_id"] for entry in cc.get("turn_order") or []]
-    cursor = order.index(_EVAL_NPC_ID) if _EVAL_NPC_ID in order else 0
-    cc["cursor"] = cursor
     cc["round_num"] = 2
-    cc["pending_reaction"] = {
+    cc["pending_attack"] = {
         "attacker_id": _EVAL_NPC_ID,
         "target_id": _EVAL_PC_ID,
         "attack_skill": "手枪",
@@ -975,6 +990,8 @@ def _setup_combat(storage, memory, world_id: str) -> None:
         "target_armor": 0,
         "difficulty": "regular",
         "bonus_penalty_dice": 0,
+        "attack_kind": "ranged",
+        "damage_type": "impaling",
         "threat": "鲍勃的枪口正对调查员胸口",
     }
     storage.set_combat_runtime(world_id, cc)
@@ -1144,6 +1161,8 @@ def _golden_director_response(messages: Sequence[dict]) -> Any:
     """主 Agent 情境脚本：按行动锚点输出工具闭环或直接交卷。"""
     key = _scenario_key(messages)
     called = _called_tool_names(messages)
+    if key == "combat":
+        return _golden_combat_response(messages)
     if key == "fast" and "open_storylet" not in called:
         return _tool_call_payload(
             messages, "open_storylet", {"ids": [_FAST_STORYLET_ID]}
@@ -1240,7 +1259,7 @@ def _golden_combat_response(messages: Sequence[dict]) -> Any:
         )
     return _tool_call_payload(
         messages,
-        "present_combat",
+        "present_directive",
         {
             "narrative_directive": (
                 "### 战斗裁决\n"
@@ -1249,7 +1268,7 @@ def _golden_combat_response(messages: Sequence[dict]) -> Any:
                 "### 战况\n"
                 "- 枪声震耳，调查员强忍肋下剧痛寻找掩体。"
             ),
-            "in_combat": True,
+            "combat_state": {"notes": "旧水壶化解致命一击，鲍勃仍在钟楼二层压制"},
         },
     )
 
@@ -1309,8 +1328,6 @@ def build_golden_fake_llm() -> FakeLLM:
             return json.dumps({"patches": []}, ensure_ascii=False)
         if "具体问题的答案" in head:
             return _golden_archivist_response(messages)
-        if "战斗轮专职裁判" in head:
-            return _golden_combat_response(messages)
         if "总导演与规则裁决者" in head:
             return _golden_director_response(messages)
         if "守秘人" in head or "演播" in head:
