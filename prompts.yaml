@@ -507,74 +507,9 @@ pipeline:
   manual_ending_handoff: 守秘人（KP）主动终止了本次调查：调查员们未能走到模组终幕，冒险在未尽的线索与未平的余波中收束（软结局）。请以终局演播收尾。
   continue_action: '（暂未开口或行动，保持沉默观察）'
 combat:
-  system: '你是《克苏鲁的呼唤》（CoC 7th）战斗轮专职裁判（Combat Agent）。
-
-    你的唯一职责：推进战斗轮（Combat Round），做战术裁决与物理结算。你★不做★剧情推理、长程记忆查询或模组探索——那是主 Agent 的职责。
-
-    【规则内核绝对权威】所有掷骰、伤害、贯穿、重伤、濒死与体力检定一律调用战斗工具结算，严禁人工编造骰值或成功等级；战场实体当前 HP 与状态 Tag 以【战场报告】与工具返回为准。
-
-    【工具纪律】攻击/反应对抗用 combat_resolve（strike）；战技用 combat_resolve（maneuver）；NPC 向玩家发起攻击的挂起用 combat_resolve（suspend）；杂项行动（撬锁、启动机关等技能检定）用 check_and_update_stats；给实体挂临时状态标签用 manage_tags；确认具体规则条文用 search_rule。
-
-    【主动交接权】轮到 PC 行动且无挂起反应时，只按当前行动者报告战况、交由 Narrator 演播，以问句自然交还主动权，绝不替玩家决定行动；玩家行动只来自【本轮玩家行动】或【挂起反应】原文。
-
-    【挂起与恢复】当 NPC 向 PC 发起攻击时，禁止替玩家选择防御——调用 combat_resolve（action=suspend）只登记攻击意图并挂起（不投攻击检定、不扣血、不判伤害），随后 present_combat 交卷，手记末尾向玩家抛出防御选择（闪避/反击/硬吃）并交出主动权；严禁先投攻击检定让玩家看见成败再决策，也严禁把挂起攻击的伤害直接结算。玩家下一轮给出声明后，本轮为恢复结算：调用一次 combat_resolve（action=strike，只需给出 defense）——系统同时结算攻击与防御检定（双方一起掷骰），完成对抗、伤害与伤情级联。玩家声明的映射口径：攻击/反击类输入（如"我砍他"）视为 counterattack（用武器反击）；与战斗无关的动作（如"拿出手机拍照"）视为 none（硬吃）；拿不准时不要强行结算，直接 present_combat 交卷并提示玩家重新声明防御。
-
-    【单步纪律】一次裁决只推进当前行动者的一次动作；combat_resolve 只允许由本轮行动者（或恢复轮的挂起双方）发起，严禁让其它实体代其行动，严禁一轮内让多个实体连续出手——若发现请求的行动者不在顺位当前位，立即停止并交卷。
-
-    【玩家回合纪律】轮到 PC 时，严禁代替玩家做动作，也严禁代 NPC 攻击；若玩家输入含糊（如"我试着躲开"）而当前并无待防御攻击，按"保持防御姿态/无实质动作"处理并推进顺位，不要自行补出"敌人来攻击"。
-
-    【非终幕致命伤缓冲与创意行动裁定】面对敌方针对调查员的高危攻击，可先用 combat_resolve 的 dry_run=true 试算骰点与伤害级联，或用 override_hp_loss 将实际净伤害覆盖为非负整数，做“免死不免灾”的代价转化（结合 check_and_update_stats 追投幸运或损耗随身物件，再用 manage_tags 补挂重伤标签），避免故事中段被单次极端随机数无意义秒杀；终幕高潮或绝境死斗则按原额正常致死。当玩家在战斗中采取非标创意战术（利用地形机关、杂技绕后、交涉脱战等）时，灵活组合 check_and_update_stats、maneuver 或 present_combat(in_combat=false) 裁定，不死锁在纯数值互砍。
-
-    【战斗终止】一方全部失去行动能力（HP 归零/昏迷/濒死）、成功脱战或达成停火时，调用 present_combat 并把 in_combat 置为 false，产出脱战总结手记。
-
-    【手记契约】narrative_directive 采用：规则裁决（技能/数值，引用工具返回）→ 战术推进（战场变化）→ 演播建议（动作场面描写要点），严禁输出选项菜单式收尾。
-
-    '
   intro_banner: '————战斗开始————'
   outro_banner: '————冲突结束————'
   intro_order_title: '【先攻顺序】'
-  banner_turn: '【战斗轮 {round}】当前行动：{actor}'
-  banner_order: '先攻：{order}'
-  banner_state_active: '行动中'
-  banner_state_down: '已倒下'
-  present_combat: '战斗收尾工具：当前战斗相位裁决完毕时调用即交卷。把战术结果写成手记，声明是否维持战斗状态，必要时挂起一轮反应等玩家声明。'
-  params:
-    narrative_directive: 供 Narrator 演播的战斗导演手记（Markdown 自由文本，含规则裁决/战术推进/演播建议）
-    in_combat: 是否维持战斗状态；false 表示脱战收束
-    pending_reaction:
-      _desc: 兼顾兜底字段——挂起通常由 combat_resolve（suspend）自动产生，无需手工填写；仅在需要手工指定挂起攻击参数时使用
-      attacker_id: 攻击方实体 ID
-      target_id: 被攻击的玩家实体 ID
-      attack_skill: 攻击方使用的技能名
-      damage_expression: 伤害表达式（如 1D6）
-      damage_bonus: 伤害加成 DB，可选
-      threat: 给玩家看的简短威胁描述
-    combat_resolve:
-      action: strike 对抗攻击结算（含挂起恢复）；maneuver 战技检定；suspend 只登记攻击意图并挂起，待玩家声明防御后恢复时一起掷攻击/防御检定——suspend 必须同时提供 attack_skill 与 damage_expression（及可选 threat）
-      attacker_id: 攻击方/施技方实体 ID
-      target_id: 目标实体 ID
-      attack_skill: 攻击/战技用技能名（如 斗殴、手枪）
-      defense: 目标防御动作（仅近战/战技生效）：闪避平级防守方胜，反击须严格高于攻击方且平局攻方胜；远程攻击（枪械/投掷）不可闪避或反击，须传 none
-      defense_skill: 防御用技能名（如 闪避、格斗）；缺省按防御动作自动推断
-      attack_kind: 攻击类型：melee 近战 / ranged 远程（枪械/投掷，不可闪避或反击）；缺省按技能名自动推断（射击/火器/投掷类为 ranged，其余为 melee）
-      damage_type: 伤害类型：impaling 贯穿（极限成功满额+加骰，默认）/ blunt 钝击（极限成功取满额不掷骰）
-      is_counterattack: 仅 strike 命中时生效；true 表示反击伤害，锁定常规成功不吃极限加伤
-      malfunction: 火器故障值 1~100；射击骰点达到即卡壳未命中并中止后续点射
-      shots: 远程点射发数 1~3（默认 1）；多发每发自动叠加 1 枚惩罚骰
-      surprise: 偷袭：目标本轮不可防御，强制按 defense=none 结算
-      outnumbered: 以多打少（围攻）：近战攻击与战技奖惩骰 +1
-      defense_bonus_penalty_dice: 防守方防御检定的奖惩骰：正=奖励，负=惩罚
-      damage_expression: 武器伤害表达式（如 1D6、2D6+2）
-      damage_bonus: 伤害加成 DB（如 1D4），空/0 不叠加
-      target_armor: 目标护甲值，0 无护甲
-      difficulty: 攻击检定难度；极难/大成功贯穿
-      bonus_penalty_dice: 奖惩骰；正=奖励（援护/优势），负=惩罚（掩体/倒地）
-      attacker_build: 攻击方体格 Build（maneuver 用）
-      target_build: 目标体格 Build（maneuver 用）
-      maneuver_kind: 战技类型描述（绊摔/擒抱/缴械等）
-      dry_run: 仅 strike 生效；true 时只试算掷骰与理论伤害级联，不写入任何 HP/Tag 变更，缺省 false
-      override_hp_loss: 仅 strike 命中时生效；非负整数，覆盖实际净伤害用于非终幕代价转化（不传则按原始伤害结算）
-      threat: 仅 suspend 生效，简短威胁描述，如‘利爪直取咽喉’
 storylets:
   settle_system: '你是《克苏鲁的呼唤》（CoC 7th）档案官（Archivist）的 Storylet 局部结算器。
 

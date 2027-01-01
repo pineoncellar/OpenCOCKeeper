@@ -18,7 +18,6 @@ from src.rules.derived import derive_entity_stats
 
 # 参战 NPC 临时标记：冲突活跃期间常驻，收束时由 diff 统一卸下
 BATTLE_TAG = "战斗中"
-_BATTLE_TAG = BATTLE_TAG  # 兼容旧引用别名
 
 # 无行动能力的持久状态 Tag（战斗结束不清除，由后续救治/剧情处理）
 _DISABLED_TAGS = frozenset({"昏迷", "濒死", "死亡"})
@@ -32,21 +31,6 @@ _ARMOR_KEYS = ("ARMOR", "护甲")
 _DB_KEYS = ("DB", "伤害加值")
 _BUILD_KEYS = ("BUILD", "体格")
 
-# 挂起攻击透传的可选静态参数键（恢复 strike 时 setdefault 补齐）
-_PENDING_OPTIONAL_KEYS = (
-    "damage_bonus",
-    "target_armor",
-    "difficulty",
-    "bonus_penalty_dice",
-    "attack_kind",
-    "damage_type",
-    "malfunction",
-    "shots",
-    "surprise",
-    "outnumbered",
-    "defense_bonus_penalty_dice",
-    "threat",
-)
 _PENDING_REQUIRED_KEYS = (
     "attacker_id",
     "target_id",
@@ -157,11 +141,6 @@ def read_combat(storage, world_id: str) -> dict:
         "acted_ids": acted_ids,
         "current_actor": current_actor,
     }
-
-
-def save_combat(storage, world_id: str, cc: dict) -> None:
-    """整体写回战况记录态软状态。"""
-    storage.set_combat_runtime(world_id, cc or {})
 
 
 # ============================================
@@ -330,7 +309,7 @@ def start_combat(
     cc = build_combat_runtime(
         storage, world_id, participant_ids, ranged=ranged, ready_gun_ids=ready_gun_ids
     )
-    save_combat(storage, world_id, cc)
+    storage.set_combat_runtime(world_id, cc)
     entities = {e["id"]: e for e in storage.get_entities(world_id)}
     # 状态：入场临时标记（非持久伤情），脱战时统一卸下
     for eid in participant_ids:
@@ -341,27 +320,6 @@ def start_combat(
         if BATTLE_TAG not in tags:
             storage.update_entity(world_id, eid, tags=tags + [BATTLE_TAG])
     return cc
-
-
-def end_combat(storage, world_id: str) -> None:
-    """兼容门面：卸下所有带战斗中标记实体的临时标记并清空战况记录态。"""
-    raw = storage.get_combat_runtime(world_id) or {}
-    order_ids = {
-        entry.get("entity_id")
-        for entry in (raw.get("turn_order") or [])
-        if isinstance(entry, dict) and entry.get("entity_id")
-    }
-    for entity in storage.get_entities(world_id):
-        tags = list(entity.get("tags") or [])
-        if BATTLE_TAG not in tags and entity["id"] not in order_ids:
-            continue
-        if BATTLE_TAG in tags:
-            storage.update_entity(
-                world_id,
-                entity["id"],
-                tags=[t for t in tags if t != BATTLE_TAG],
-            )
-    save_combat(storage, world_id, {})
 
 
 # ============================================
