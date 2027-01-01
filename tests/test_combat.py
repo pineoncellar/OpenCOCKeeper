@@ -1,16 +1,22 @@
 # -*- coding: utf-8 -*-
 """
 @File     :   test_combat.py
-@Desc     :   战斗规则内核单测：先攻排序、对抗比较、战技拦截、贯穿伤害、重伤濒死级联
-@Note     :   覆盖决策要点——闪避严格大于、反击平局攻击方胜、贯穿满额+加骰、
-             重伤按净伤达到半血判定且护甲全挡不判、HP 归零重伤濒死
+@Desc     :   战斗规则内核单测：先攻排序、对抗比较、故障、贯穿/钝击伤害、重伤濒死级联
+@Note     :   覆盖决策要点——闪避平级防守方胜、反击平局攻方胜、贯穿满额+加骰、
+             钝击极限取满不掷骰、重伤按净伤达到半血判定且护甲全挡不判、HP 归零重伤濒死
 """
 
 import pytest
 
 from src.rules.checks import SuccessLevel
 from src.rules.combat import (
+    ATTACK_KINDS,
+    ATTACK_MELEE,
+    ATTACK_RANGED,
     Combatant,
+    DAMAGE_BLUNT,
+    DAMAGE_IMPALING,
+    DAMAGE_TYPES,
     DEFENSE_COUNTERATTACK,
     DEFENSE_DODGE,
     DEFENSE_NONE,
@@ -18,6 +24,7 @@ from src.rules.combat import (
     TAG_MAJOR_WOUND,
     TAG_PRONE,
     TAG_UNCONSCIOUS,
+    check_malfunction,
     compare_success_levels,
     dexterity_order,
     expression_max,
@@ -104,13 +111,16 @@ def test_compare_levels_relative():
     assert compare_success_levels(SuccessLevel.FAILURE, SuccessLevel.HARD) == -1
 
 
-def test_opposed_dodge_requires_strictly_greater():
-    # 闪避需严格大于：防守方常规成功但攻击方困难成功 → 平级差一档，仍被击中
+def test_opposed_dodge_defender_wins_on_tie():
+    # CoC 7th 闪避平级防守方胜：防守方常规成功但攻击方困难成功 → 攻击方严格更高仍命中
     r = opposed_combat(SuccessLevel.HARD, SuccessLevel.REGULAR, DEFENSE_DODGE)
     assert r["attacker_hits"] is True and r["defender_evades"] is False
     # 防守方极难 > 攻击方常规 → 成功闪开
     r2 = opposed_combat(SuccessLevel.REGULAR, SuccessLevel.EXTREME, DEFENSE_DODGE)
     assert r2["attacker_hits"] is False and r2["defender_evades"] is True
+    # 同级平局 → 防守方闪开
+    r3 = opposed_combat(SuccessLevel.REGULAR, SuccessLevel.REGULAR, DEFENSE_DODGE)
+    assert r3["attacker_hits"] is False and r3["defender_evades"] is True
 
 
 def test_opposed_counterattack_tie_attacker_wins():
@@ -139,9 +149,47 @@ def test_opposed_fumble_marked():
     assert r["attacker_fumbled"] is True and r["attacker_hits"] is False
 
 
+def test_opposed_counterattack_wins_when_attacker_fails():
+    # 攻击失败而防守方成功 → 反击方胜；双方均失败则均未命中
+    r = opposed_combat(
+        SuccessLevel.FAILURE, SuccessLevel.REGULAR, DEFENSE_COUNTERATTACK
+    )
+    assert r["counter_hits"] is True and r["attacker_hits"] is False
+    r2 = opposed_combat(
+        SuccessLevel.FUMBLE, SuccessLevel.EXTREME, DEFENSE_COUNTERATTACK
+    )
+    assert r2["counter_hits"] is True and r2["attacker_hits"] is False
+    r3 = opposed_combat(
+        SuccessLevel.FAILURE, SuccessLevel.FAILURE, DEFENSE_COUNTERATTACK
+    )
+    assert r3["counter_hits"] is False and r3["attacker_hits"] is False
+
+
 def test_opposed_unknown_defense_raises():
     with pytest.raises(ValueError):
         opposed_combat(SuccessLevel.REGULAR, SuccessLevel.REGULAR, "parry")
+
+
+def test_check_malfunction_threshold():
+    assert check_malfunction(50, 50) is True
+    assert check_malfunction(49, 50) is False
+    assert check_malfunction(100, None) is False
+
+
+def test_attack_and_damage_constants():
+    assert ATTACK_KINDS == frozenset({ATTACK_MELEE, ATTACK_RANGED})
+    assert DAMAGE_TYPES == frozenset({DAMAGE_IMPALING, DAMAGE_BLUNT})
+
+
+def test_rules_package_exports_new_combat_names():
+    import src.rules as rules
+
+    for name in (
+        "ATTACK_MELEE", "ATTACK_RANGED", "ATTACK_KINDS",
+        "DAMAGE_IMPALING", "DAMAGE_BLUNT", "DAMAGE_TYPES",
+        "check_malfunction",
+    ):
+        assert name in rules.__all__ and hasattr(rules, name)
 
 
 # ============================================
@@ -177,6 +225,13 @@ def test_expression_max_resolves():
     assert expression_max("5") == 5
 
 
+def test_expression_max_negative_bonus():
+    # 负加成取最大可能值：-1→-1，-1D4 取最小扣减即 -1
+    assert expression_max("-1") == -1
+    assert expression_max("-2") == -2
+    assert expression_max("-1D4") == -1
+
+
 def test_expression_max_invalid_raises():
     with pytest.raises(ValueError):
         expression_max("abc")
@@ -198,6 +253,67 @@ def test_damage_impale_max_plus_rolled():
 def test_damage_hard_success_not_impale():
     r = roll_damage_result("1D8", SuccessLevel.HARD, rng=SeqRng([7]))
     assert r.impale is False and r.total == 7
+
+
+def test_damage_counterattack_capped_to_regular():
+    # 反击锁定常规成功：不贯穿、只掷常规武器骰 + DB 骰
+    rng = SeqRng([4, 2])
+    r = roll_damage_result(
+        "1D6", SuccessLevel.EXTREME, rng=rng,
+        damage_bonus="1D4", is_counterattack=True,
+    )
+    assert r.impale is False and r.extreme_damage is False
+    assert r.rolled == 4 and r.bonus_rolled == 2 and r.total == 6
+    assert rng._values == []
+
+
+def test_damage_blunt_extreme_takes_max_without_rolling():
+    # 钝击极限伤害=满额武器+DB 上限，不额外掷骰
+    r = roll_damage_result(
+        "1D6", SuccessLevel.EXTREME, rng=SeqRng([]),
+        damage_bonus="+1D4", damage_type=DAMAGE_BLUNT,
+    )
+    assert r.impale is False and r.extreme_damage is True
+    assert r.max_value == 6 and r.bonus_max == 4 and r.total == 10
+    assert r.damage_type == DAMAGE_BLUNT and r.rolled == 0
+
+
+def test_damage_impaling_never_rerolls_bonus():
+    # 贯穿=满额武器+DB 上限+额外一次武器掷骰，绝不重复掷 DB
+    rng = SeqRng([4, 99])
+    r = roll_damage_result(
+        "1D6", SuccessLevel.CRITICAL, rng=rng, damage_bonus="1D4",
+    )
+    assert r.impale is True and r.extreme_damage is True
+    assert r.total == 6 + 4 + 4
+    assert rng._values == [99]
+
+
+def test_damage_regular_with_positive_and_negative_bonus():
+    r = roll_damage_result(
+        "1D6", SuccessLevel.REGULAR, rng=SeqRng([4, 2]),
+        damage_bonus="+1D4",
+    )
+    assert r.total == 6 and r.bonus_rolled == 2 and r.damage_bonus == "1D4"
+    r2 = roll_damage_result(
+        "1D6", SuccessLevel.REGULAR, rng=SeqRng([4]),
+        damage_bonus="-2",
+    )
+    assert r2.total == 2
+    # 负加成使总伤为负时钳位为 0
+    r3 = roll_damage_result(
+        "1D6", SuccessLevel.REGULAR, rng=SeqRng([1]),
+        damage_bonus="-3",
+    )
+    assert r3.total == 0
+
+
+def test_damage_blunt_extreme_negative_bonus_clamped():
+    r = roll_damage_result(
+        "1D6", SuccessLevel.EXTREME, rng=SeqRng([]),
+        damage_bonus="-1D4", damage_type=DAMAGE_BLUNT,
+    )
+    assert r.bonus_max == -1 and r.total == 5
 
 
 # ============================================
